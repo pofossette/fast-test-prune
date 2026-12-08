@@ -143,6 +143,14 @@ function truthy(value: string | undefined): boolean {
   return value === '1' || value === 'true';
 }
 
+/** True when budget pruning mode (not off, not shadow) is active for this run. */
+export function isBudgetModeActive(options: BudgetPluginOptions = {}): boolean {
+  if (truthy(process.env.VITEST_BUDGET_SKIP)) return false;
+  if (truthy(process.env.VITEST_BUDGET_SHADOW)) return false;
+  const budget = process.env.VITEST_BUDGET ?? options.budget;
+  return budget !== undefined && parseBudgetMs(budget) !== null;
+}
+
 // ── Module-level registry (sequencer + reporter share one instance) ───
 
 let activeOptions: BudgetPluginOptions = {};

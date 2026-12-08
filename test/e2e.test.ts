@@ -37,7 +37,11 @@ function git(args: string[]): string {
   return execFileSync('git', args, { cwd: fixture, encoding: 'utf8' });
 }
 
-function runVitest(env: Record<string, string>): { stdout: string; stderr: string } {
+function runVitest(env: Record<string, string>): {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+} {
   const childEnv: Record<string, string> = {
     PATH: process.env.PATH ?? '',
     HOME: process.env.HOME ?? '',
@@ -59,6 +63,7 @@ function runVitest(env: Record<string, string>): { stdout: string; stderr: strin
     // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI colors requires matching the ESC control character
     s.replace(/\u001b\[[0-9;]*m/g, '');
   return {
+    status: result.status,
     stdout: strip(result.stdout ?? ''),
     stderr: strip(`${result.stderr ?? ''}${result.error ? `\n${result.error.message}` : ''}`),
   };
@@ -165,5 +170,12 @@ describe('e2e: real vitest run with the plugin', () => {
     const last = records[records.length - 1]!;
     expect(last.mode).toBe('shadow');
     expect(last.shadowRecall).toBe(1);
+  });
+
+  it('exits 0 on docs-only changes when budget mode prunes the run set to empty', () => {
+    git(['checkout', '--', 'src/foo.ts']);
+    write('docs/README.md', '# Docs\n');
+    const result = runVitest({ VITEST_BUDGET: '10s' });
+    expect(result.status).toBe(0);
   });
 });

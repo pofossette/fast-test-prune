@@ -12,7 +12,7 @@
 
 import { BudgetReporter } from './reporter.js';
 import { BudgetSequencer } from './sequencer.js';
-import { type BudgetPluginOptions, setActiveOptions } from './session.js';
+import { type BudgetPluginOptions, isBudgetModeActive, setActiveOptions } from './session.js';
 
 interface SequenceConfigLike {
   sequencer?: unknown;
@@ -22,6 +22,7 @@ interface SequenceConfigLike {
 interface TestConfigLike {
   reporters?: unknown;
   sequence?: SequenceConfigLike;
+  passWithNoTests?: boolean;
   [key: string]: unknown;
 }
 
@@ -53,6 +54,11 @@ export function vitestBudget(options: BudgetPluginOptions = {}): VitestBudgetPlu
       test.reporters = [...normalized, reporter];
       test.sequence ??= {};
       test.sequence.sequencer = BudgetSequencer;
+      // An empty budgeted run set (e.g. docs-only diff) should exit 0 rather
+      // than failing with Vitest's "No test files found" error.
+      if (isBudgetModeActive(options) && test.passWithNoTests === undefined) {
+        test.passWithNoTests = true;
+      }
     },
   };
 }
