@@ -1,0 +1,23 @@
+{
+  "name": "vitest-plugin-budget-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt native core (win32-x64-msvc) for vitest-plugin-budget.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "vitest-plugin-budget.win32-x64-msvc.node",
+  "files": [
+    "vitest-plugin-budget.win32-x64-msvc.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

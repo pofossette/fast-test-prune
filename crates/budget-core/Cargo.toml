@@ -1,0 +1,29 @@
+[package]
+name = "vitest-plugin-budget-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native core for vitest-plugin-budget: impacted-test selection, budget planning, git diff and AST parsing."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi = { version = "2", features = ["serde-json", "napi4"] }
+napi-derive = "2"
+# Zero-subprocess git access: .git/index status, tree diffs, worktree diffs.
+gix = { version = "0.91", default-features = false, features = ["basic", "status", "sha1", "max-performance"] }
+# Parallel AST parsing.
+oxc_parser = "0.162"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_span = "0.162"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+# Compact binary graph cache (.vitest-budget/graph.bin).
+bincode = { version = "2", features = ["serde"] }
+indexmap = { version = "2", features = ["serde"] }
+
+[build-dependencies]
+napi-build = "2"

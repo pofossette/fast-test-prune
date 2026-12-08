@@ -4,3 +4,7 @@ coverage/
 .vitest-budget/
 .DS_Store
 *.tsbuildinfo
+
+# Rust / NAPI-RS native core
+target/
+*.node

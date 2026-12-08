@@ -38,6 +38,26 @@
     "README.md",
     "LICENSE"
   ],
+  "napi": {
+    "name": "vitest-plugin-budget",
+    "triples": {
+      "defaults": false,
+      "additional": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+      ]
+    }
+  },
+  "optionalDependencies": {
+    "vitest-plugin-budget-darwin-arm64": "0.1.0",
+    "vitest-plugin-budget-darwin-x64": "0.1.0",
+    "vitest-plugin-budget-linux-arm64-gnu": "0.1.0",
+    "vitest-plugin-budget-linux-x64-gnu": "0.1.0",
+    "vitest-plugin-budget-win32-x64-msvc": "0.1.0"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -51,6 +71,8 @@
     "check:pack": "pnpm build && publint && npm pack --dry-run",
     "test": "vitest run",
     "test:watch": "vitest",
+    "build:native": "napi build --release --platform",
+    "test:native": "napi build --release && vitest run test/native.test.ts",
     "prepare": "husky"
   },
   "dependencies": {
@@ -61,6 +83,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.0",
+    "@napi-rs/cli": "^2.18.4",
     "@types/node": "^22.10.0",
     "husky": "^9.1.7",
     "markdownlint-cli2": "^0.18.1",

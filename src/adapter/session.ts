@@ -54,6 +54,12 @@ import type {
   Selection,
 } from '../core/types.js';
 import { parseBudgetMs } from '../core/types.js';
+import { getNativeBinding } from '../native/binding.js';
+import {
+  getChangedFilesNative,
+  planWithinBudgetNative,
+  selectImpactedTestsNative,
+} from '../native/bridge.js';
 import { createResolver, extractProjectContexts, type ProjectContext } from './resolver.js';
 
 export interface BudgetPluginOptions {
@@ -272,7 +278,15 @@ export class BudgetSession {
       base: process.env.VITEST_BUDGET_BASE ?? this.options.base,
       head: process.env.VITEST_BUDGET_HEAD ?? this.options.head,
     };
-    const diff = getChangedFilesWithPatch(repoRoot, diffOptions);
+    // Prefer the zero-subprocess native diff; pre-push stdin and native
+    // failures fall back to the TS git-spawn path (which also captures the
+    // per-file patch text in a single spawn — the native path re-spawns it
+    // lazily inside touchedSymbolsOf).
+    const nativeDiff = getChangedFilesNative(repoRoot, diffOptions);
+    const diff =
+      nativeDiff !== null
+        ? { ...nativeDiff, patchByFile: new Map<string, string>() }
+        : getChangedFilesWithPatch(repoRoot, diffOptions);
 
     const base: Omit<WarmState, 'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols'> = {
       mode,
@@ -396,7 +410,7 @@ export class BudgetSession {
       if (this.options.fanOutNeighborCap !== undefined) {
         collectOptions.fanOutNeighborCap = this.options.fanOutNeighborCap;
       }
-      selection = selectImpactedTests({
+      const selectionInput: SelectImpactedTestsInput = {
         changedFiles: diffChanged,
         allTestFiles,
         graph: warm.graph,
@@ -408,24 +422,28 @@ export class BudgetSession {
         channels: this.options.channels,
         weights: this.options.weights,
         fusion: this.options.fusion,
-      });
+      };
+      const native = getNativeBinding();
+      selection = native
+        ? selectImpactedTestsNative(selectionInput)
+        : selectImpactedTests(selectionInput);
       // Deleted files report alongside changed ones (they recall via
       // surviving importers).
       selection.changedFiles = [...diffChanged, ...diffDeleted];
 
       if (!selection.global) {
         const budget = effectiveBudgetMs(budgetMs ?? 0, this.options);
-        plan = planWithinBudget(
-          selection,
-          (file) => durationForMs(durationStore, file, fileBytes(this.repoRoot, file)),
-          budget,
-          {
-            ranking: this.options.ranking,
-            pruning: this.options.pruning,
-            projectOf: (path) =>
-              projects.find((p) => path.startsWith(p.prefix))?.prefix ?? defaultBucketOf(path),
-          },
-        );
+        const estimate = (file: string): number =>
+          durationForMs(durationStore, file, fileBytes(this.repoRoot, file));
+        const planOptions = {
+          ranking: this.options.ranking,
+          pruning: this.options.pruning,
+          projectOf: (path: string) =>
+            projects.find((p) => path.startsWith(p.prefix))?.prefix ?? defaultBucketOf(path),
+        };
+        plan = native
+          ? planWithinBudgetNative(selection, estimate, budget, planOptions)
+          : planWithinBudget(selection, estimate, budget, planOptions);
       }
     }
 

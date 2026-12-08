@@ -19,6 +19,13 @@ ordering. Humans start at [README.md](README.md); architecture details live in
 - `VITEST_BUDGET_BASE` / `VITEST_BUDGET_HEAD` env vars must reach **both**
   `getChangedFiles` and `touchedSymbolsOf` (see
   [`test/session-env.test.ts`](test/session-env.test.ts)).
+- **The native core is optional.** When the NAPI binding is absent, every
+  native call site must fall back to the TS implementation in `src/core/`
+  (same inputs, same outputs — `test/native.test.ts` is the parity gate).
+  `VITEST_BUDGET_NO_NATIVE=1` forces the fallback.
+- **No heavy Rust builds locally.** `cargo check` is fine for syntax/API
+  verification; `cargo test` and `napi build` run on GitHub Actions (see
+  `.github/workflows/ci.yml`).
 
 ## Minimal verification
 
@@ -40,6 +47,11 @@ Single test file: `pnpm exec vitest run test/<file>.test.ts`.
 
 - `src/core/` — pure planner: diff, parser, import graph, selection, state,
   explain-trace formatting.
+- `src/native/` — optional NAPI-RS binding: platform loader with TS fallback
+  (`binding.ts`) and rule pre-matching / Map↔object bridging (`bridge.ts`).
+- `crates/budget-core/` — Rust native core (NAPI-RS + gix + oxc + rayon +
+  bincode). Ports `selectImpactedTests` / `planWithinBudget` / git diff /
+  module parsing; the TS core stays the reference implementation.
 - `src/adapter/` — Vitest integration: plugin entry, sequencer, reporter,
   session, resolver (`vitest/node` types only here).
 - `src/cli.ts` — `vitest-budget` bin: standalone `--explain` runner that

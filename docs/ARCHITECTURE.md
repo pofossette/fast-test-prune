@@ -89,3 +89,21 @@
 - `Core` 必须保持零 `vitest` 依赖，可在纯 Node 环境中毫秒级跑完回测。
 - 任何情况下，静态分析缓存损坏或缺失都必须安全退化为全量重建或全量测试，不得静默漏测。
 - 多 `test.projects` 场景下，同一测试文件必须保留其所属 `TestProject` 上下文，确保各项目的 `environment`（如 `node` vs `jsdom`）与独立 `alias` 不丢失。
+
+---
+
+## 4. 可选 Rust 原生内核（NAPI-RS）
+
+`crates/budget-core/` 用 Rust 重写了选测热路径，通过 NAPI-RS 暴露给 Node；**TS 内核（`src/core/`）仍是参考实现与运行时兜底**——原生绑定缺失时（未安装平台包、平台不支持、`VITEST_BUDGET_NO_NATIVE=1`），所有调用点静默回退到 TS，行为完全一致（`test/native.test.ts` 是双向对拍门禁）。
+
+### 导出面（`src/native/binding.ts` 加载，`src/native/bridge.ts` 适配）
+
+- `planSelection` / `planWithinBudget`：多路召回、亚线性融合、风险密度排序与预算裁剪的完整移植，保留 `channels` / `weights` / `fusion` / `ranking` / `pruning` 全部输入。
+- `getChangedFiles`：基于 `gix`（gitoxide）的零子进程 diff——worktree（含 untracked）、`--staged`、`<base>...<head>`（merge-base 语义，含 rename 跟踪）。
+- `updateGraphCache` / `parseModule`：`oxc` AST 解析 + `rayon` 并行 stat/解析，解析结果以 `bincode` 持久化到 `.vitest-budget/graph.bin`。
+
+### 边界设计
+
+- **规则匹配留在 JS 侧**：`AssociationRule.match` 可以是 RegExp 或函数，无法跨越 NAPI 边界；TS 侧按「首个命中规则」预匹配为 `RuleDecision`（global / ignore / recall + 已解析的目标测试集），Rust 只消费决策结果。
+- **解析缓存按 specifier 存储**：模块解析（alias、tsconfig paths）保持单一份实现在 TS Adapter，Rust 缓存只存原始 specifier 边与导出符号，按 `mtime+size` 增量失效。
+- **平台分发**：5 个平台包（`npm/darwin-arm64`、`darwin-x64`、`linux-x64-gnu`、`linux-arm64-gnu`、`win32-x64-msvc`）经 `optionalDependencies` 声明；构建产物 `.node` 也可直接落在包根供本地开发加载。主包不携带原生二进制，因此纯 JS 安装始终可用（TS 兜底）。

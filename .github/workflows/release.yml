@@ -2,16 +2,56 @@ name: Release
 
 # Triggered only by pushing a version tag, e.g.:
 #   git tag v0.1.0 && git push origin v0.1.0
+#
+# NOTE: `npm publish` is intentionally NOT run here yet. Publishing resumes
+# once the native platform packages (npm/*) are published alongside the main
+# package; until then the workflow builds + tests every native target and
+# attaches the .node artifacts to the GitHub release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: write # for the GitHub release
-  id-token: write # for npm Trusted Publishing (OIDC provenance)
 
 jobs:
+  napi-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-14 }
+          - { target: x86_64-apple-darwin, os: macos-13 }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build native binding (${{ matrix.target }})
+        run: pnpm exec napi build --release --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: napi-${{ matrix.target }}
+          path: "*.node"
+
   release:
+    needs: napi-build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,23 +62,27 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          registry-url: https://registry.npmjs.org
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm typecheck
+      - name: Build native core (host target)
+        run: pnpm exec napi build --release
       - run: pnpm test
       - run: pnpm build
       - run: pnpm exec publint
 
-      # Publishes with OIDC provenance via npm Trusted Publishing
-      # (id-token: write above). If Trusted Publishing is not configured for
-      # the package, set an NPM_TOKEN repository secret instead — the
-      # NODE_AUTH_TOKEN env below is the fallback credential.
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: napi-*
+          path: artifacts
+          merge-multiple: true
 
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          files: artifacts/*.node

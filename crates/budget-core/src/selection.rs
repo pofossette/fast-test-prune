@@ -1,0 +1,665 @@
+//! Impacted-test selection: multi-channel recall → denoise → rank → budget.
+//! Port of `selectImpactedTests` from `src/core/selection.ts`.
+//!
+//! The declarative-rule *matching* (RegExp / function matchers) stays on the
+//! JS side; this module consumes pre-matched `RuleDecision`s so behavior is
+//! identical without porting JS regex semantics.
+
+use std::collections::{HashMap, HashSet};
+
+use indexmap::IndexMap;
+
+use crate::graph::{
+    collect_dependents, default_bucket_of, is_test_file, CollectOptions, DEFAULT_FAN_OUT_NEIGHBOR_CAP,
+    DEFAULT_FAN_OUT_THRESHOLD, DEFAULT_MAX_HOPS,
+};
+use crate::types::{
+    PlanSelectionInput, RecallReason, RuleAction, SelectedTest, Selection,
+};
+
+/// Basenames whose name-mapping would recall half the repo.
+const GENERIC_BASENAMES: [&str; 5] = ["index", "types", "constants", "utils", "helpers"];
+
+/// Extra weight for a second independent recall channel (sub-linear fusion).
+const SECOND_CHANNEL_BONUS: f64 = 0.25;
+const PROJECT_TESTS_SCORE: f64 = 25.0;
+
+#[derive(Clone, Copy, Debug)]
+struct Weights {
+    changed_test: f64,
+    name_mapping_same_path: f64,
+    name_mapping_same_project: f64,
+    name_mapping_cross_project: f64,
+    rule_recall: f64,
+    dependency_base: f64,
+    dependency_hop_penalty: f64,
+}
+
+const DEFAULT_WEIGHTS: Weights = Weights {
+    changed_test: 100.0,
+    name_mapping_same_path: 85.0,
+    name_mapping_same_project: 70.0,
+    name_mapping_cross_project: 25.0,
+    rule_recall: 70.0,
+    dependency_base: 100.0,
+    dependency_hop_penalty: 20.0,
+};
+
+pub fn is_parseable(path: &str) -> bool {
+    const PARSEABLE_SUFFIXES: [&str; 5] = [".ts", ".tsx", ".js", ".jsx", ".mjs"];
+    PARSEABLE_SUFFIXES.iter().any(|s| path.ends_with(s))
+}
+
+fn is_dependency_candidate(path: &str) -> bool {
+    const CANDIDATE_SUFFIXES: [&str; 11] = [
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".sql", ".json", ".yaml", ".yml", ".proto", ".go",
+    ];
+    CANDIDATE_SUFFIXES.iter().any(|s| path.ends_with(s))
+}
+
+fn is_ts(path: &str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".tsx")
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn stem(path: &str) -> &str {
+    let base = basename(path);
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return stripped;
+        }
+    }
+    base
+}
+
+/// Directory path inside its project, sans the conventional src/test root.
+fn inner_dir(path: &str, project_prefix: &str) -> String {
+    let rel = &path[project_prefix.len().min(path.len())..];
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    parts.pop();
+    parts
+        .into_iter()
+        .filter(|p| *p != "src" && *p != "test" && *p != "__tests__")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Two-segment project prefix heuristic (`packages/x/`, `apps/x/`, ...).
+fn heuristic_prefix_of(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() >= 2 {
+        Some(format!("{}/{}/", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct TestAccum {
+    mandatory: bool,
+    reasons: Vec<RecallReason>,
+    /// Best score per recall channel kind.
+    channel_scores: HashMap<&'static str, f64>,
+}
+
+fn upsert(
+    tests: &mut IndexMap<String, TestAccum>,
+    file: &str,
+    score: f64,
+    mandatory: bool,
+    reason: RecallReason,
+) {
+    let channel = reason.channel();
+    let entry = tests.entry(file.to_string()).or_default();
+    entry.mandatory = entry.mandatory || mandatory;
+    entry.reasons.push(reason);
+    let prev = entry.channel_scores.get(channel).copied().unwrap_or(0.0);
+    if score > prev {
+        entry.channel_scores.insert(channel, score);
+    }
+}
+
+fn combine_scores(channel_scores: &HashMap<&'static str, f64>, mode: &str, factor: f64) -> f64 {
+    let mut ranked: Vec<f64> = channel_scores.values().copied().collect();
+    ranked.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    match mode {
+        "sum" => ranked.iter().sum(),
+        "max" => ranked.first().copied().unwrap_or(0.0),
+        _ => ranked.first().copied().unwrap_or(0.0) + factor * ranked.get(1).copied().unwrap_or(0.0),
+    }
+}
+
+pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
+    let test_set: HashSet<&str> = input.all_test_files.iter().map(String::as_str).collect();
+    let mut tests: IndexMap<String, TestAccum> = IndexMap::new();
+    let mut global_reasons: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    let mut matched_changed: HashSet<&str> = HashSet::new();
+
+    let channels = (
+        input.channels.changed_test.unwrap_or(true),
+        input.channels.name_mapping.unwrap_or(true),
+        input.channels.dependency.unwrap_or(true),
+        input.channels.config_rules.unwrap_or(true),
+    );
+    let (ch_changed_test, ch_name_mapping, ch_dependency, ch_config_rules) = channels;
+    let weights = Weights {
+        changed_test: input.weights.changed_test.unwrap_or(DEFAULT_WEIGHTS.changed_test),
+        name_mapping_same_path: input
+            .weights
+            .name_mapping_same_dir
+            .unwrap_or(DEFAULT_WEIGHTS.name_mapping_same_path),
+        name_mapping_same_project: input
+            .weights
+            .name_mapping_same_pkg
+            .unwrap_or(DEFAULT_WEIGHTS.name_mapping_same_project),
+        name_mapping_cross_project: input
+            .weights
+            .name_mapping_cross_pkg
+            .unwrap_or(DEFAULT_WEIGHTS.name_mapping_cross_project),
+        rule_recall: input.weights.config_rule.unwrap_or(DEFAULT_WEIGHTS.rule_recall),
+        dependency_base: input
+            .weights
+            .dependency_base
+            .unwrap_or(DEFAULT_WEIGHTS.dependency_base),
+        dependency_hop_penalty: input
+            .weights
+            .dependency_hop_decay
+            .unwrap_or(DEFAULT_WEIGHTS.dependency_hop_penalty),
+    };
+    let rule_decisions: HashMap<&str, &crate::types::RuleDecision> = if ch_config_rules {
+        input
+            .rule_decisions
+            .iter()
+            .map(|d| (d.changed_file.as_str(), d))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let projects = &input.projects;
+    let prefix_of = |path: &str| -> Option<String> {
+        projects
+            .iter()
+            .find(|p| path.starts_with(&p.prefix))
+            .map(|p| p.prefix.clone())
+            .or_else(|| heuristic_prefix_of(path))
+    };
+
+    let mut tests_by_stem: HashMap<String, Vec<&str>> = HashMap::new();
+    for file in &input.all_test_files {
+        let file_stem = stem(file);
+        let test_stem = file_stem
+            .strip_suffix(".test")
+            .or_else(|| file_stem.strip_suffix(".spec"))
+            .unwrap_or(file_stem);
+        tests_by_stem
+            .entry(test_stem.to_string())
+            .or_default()
+            .push(file.as_str());
+    }
+
+    // Channel 3 first: declarative rules decide global vs. targeted.
+    let mut graph_candidates: Vec<String> = input.extra_graph_candidates.clone();
+    for file in &input.changed_files {
+        let file = file.as_str();
+        if is_test_file(file) {
+            if ch_changed_test {
+                upsert(&mut tests, file, weights.changed_test, true, RecallReason::ChangedTest);
+                matched_changed.insert(file);
+            }
+            continue;
+        }
+        if let Some(decision) = rule_decisions.get(file) {
+            match decision.action {
+                Some(RuleAction::Global) => {
+                    global_reasons.push(format!("{file} ({})", decision.rule));
+                    matched_changed.insert(file);
+                    continue;
+                }
+                Some(RuleAction::Ignore) => {
+                    matched_changed.insert(file);
+                    continue;
+                }
+                Some(RuleAction::Recall) => {
+                    let score = decision.score.unwrap_or(weights.rule_recall);
+                    let mandatory = decision.mandatory.unwrap_or(true);
+                    for test in &decision.tests {
+                        if test_set.contains(test.as_str()) {
+                            upsert(
+                                &mut tests,
+                                test,
+                                score,
+                                mandatory,
+                                RecallReason::Rule {
+                                    rule: decision.rule.clone(),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(hint) = &decision.hint {
+                        hints.push(hint.clone());
+                    }
+                    matched_changed.insert(file);
+                    continue;
+                }
+                None => {}
+            }
+        }
+        // Channel 1: path/name mapping, weighted by path affinity.
+        if ch_name_mapping && is_ts(file) && !GENERIC_BASENAMES.contains(&stem(file)) {
+            let name = stem(file);
+            let changed_prefix = prefix_of(file);
+            let changed_dir = changed_prefix
+                .as_deref()
+                .map(|prefix| inner_dir(file, prefix))
+                .unwrap_or_default();
+            if let Some(matched_tests) = tests_by_stem.get(name) {
+                for test in matched_tests {
+                    let test_prefix = prefix_of(test);
+                    let mut score = weights.name_mapping_cross_project;
+                    if test_prefix.is_some() && test_prefix == changed_prefix {
+                        score = match &test_prefix {
+                            Some(prefix) if inner_dir(test, prefix) == changed_dir => {
+                                weights.name_mapping_same_path
+                            }
+                            _ => weights.name_mapping_same_project,
+                        };
+                    }
+                    upsert(
+                        &mut tests,
+                        test,
+                        score,
+                        false,
+                        RecallReason::NameMapping {
+                            source: file.to_string(),
+                        },
+                    );
+                    matched_changed.insert(file);
+                }
+            }
+        }
+        if ch_dependency && is_dependency_candidate(file) {
+            graph_candidates.push(file.to_string());
+        }
+    }
+
+    // Channel 2: reverse dependency graph with symbol propagation.
+    if ch_dependency {
+        let touched_symbols: HashMap<String, Option<HashSet<String>>> = input
+            .touched_symbols
+            .iter()
+            .map(|(file, symbols)| {
+                (
+                    file.clone(),
+                    symbols
+                        .as_ref()
+                        .map(|list| list.iter().cloned().collect()),
+                )
+            })
+            .collect();
+        let collect_options = CollectOptions {
+            max_hops: input.collect_options.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
+            fan_out_threshold: input
+                .collect_options
+                .fan_out_threshold
+                .unwrap_or(DEFAULT_FAN_OUT_THRESHOLD),
+            fan_out_neighbor_cap: input
+                .collect_options
+                .fan_out_neighbor_cap
+                .unwrap_or(DEFAULT_FAN_OUT_NEIGHBOR_CAP),
+            touched_symbols,
+        };
+        let bucket_of = |path: &str| -> String {
+            projects
+                .iter()
+                .find(|p| path.starts_with(&p.prefix))
+                .map(|p| p.prefix.clone())
+                .unwrap_or_else(|| default_bucket_of(path))
+        };
+        let hits = collect_dependents(
+            &input.graph,
+            &graph_candidates,
+            &collect_options,
+            &is_test_file,
+            &bucket_of,
+        );
+        for hit in hits.values() {
+            if !test_set.contains(hit.file.as_str()) {
+                continue;
+            }
+            upsert(
+                &mut tests,
+                &hit.file,
+                weights.dependency_base - weights.dependency_hop_penalty * hit.hops as f64,
+                false,
+                RecallReason::Dependency {
+                    source: hit.origin.clone(),
+                    hops: hit.hops,
+                    symbol_filtered: hit.symbol_filtered,
+                },
+            );
+        }
+        for file in &graph_candidates {
+            if input.graph.reverse.get(file).map_or(0, Vec::len) > 0 {
+                matched_changed.insert(file);
+            }
+        }
+    }
+
+    // Non-source files inside a known project that produced no recall at all
+    // fall back to that project's tests (assets, fixtures, SQL, ...).
+    for file in &input.changed_files {
+        let file = file.as_str();
+        if matched_changed.contains(file) || is_parseable(file) {
+            continue;
+        }
+        let Some(project) = projects.iter().find(|p| file.starts_with(&p.prefix)) else {
+            continue;
+        };
+        for test in &input.all_test_files {
+            if test.starts_with(&project.prefix) {
+                upsert(
+                    &mut tests,
+                    test,
+                    PROJECT_TESTS_SCORE,
+                    false,
+                    RecallReason::Rule {
+                        rule: "project-tests".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    let fusion_mode = input.fusion.mode.as_deref().unwrap_or("sublinear");
+    let fusion_factor = input
+        .fusion
+        .second_channel_factor
+        .unwrap_or(SECOND_CHANNEL_BONUS);
+
+    Selection {
+        global: !global_reasons.is_empty(),
+        global_reasons,
+        tests: tests
+            .into_iter()
+            .map(|(file, accum)| SelectedTest {
+                file,
+                score: combine_scores(&accum.channel_scores, fusion_mode, fusion_factor),
+                mandatory: accum.mandatory,
+                reasons: accum.reasons,
+            })
+            .collect(),
+        changed_files: input.changed_files.clone(),
+        unmatched_files: input
+            .changed_files
+            .iter()
+            .filter(|f| !matched_changed.contains(f.as_str()) && prefix_of(f).is_none())
+            .cloned()
+            .collect(),
+        hints,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ChannelsInput, EdgeKind, FusionInput, GraphInput, Names, PlanSelectionInput, ProjectInfo,
+        ReverseEdge, RuleDecision, WeightsInput,
+    };
+
+    const ALL_TESTS: [&str; 5] = [
+        "packages/foo/test/bar.test.ts",
+        "packages/foo/test/nested/bar.test.ts",
+        "packages/foo/test/baz.test.ts",
+        "packages/other/test/bar.test.ts",
+        "apps/web/test/bar.test.ts",
+    ];
+
+    fn projects() -> Vec<ProjectInfo> {
+        vec![
+            ProjectInfo {
+                name: "foo".into(),
+                prefix: "packages/foo/".into(),
+            },
+            ProjectInfo {
+                name: "other".into(),
+                prefix: "packages/other/".into(),
+            },
+            ProjectInfo {
+                name: "web".into(),
+                prefix: "apps/web/".into(),
+            },
+        ]
+    }
+
+    fn base_input(changed: &[&str]) -> PlanSelectionInput {
+        PlanSelectionInput {
+            changed_files: changed.iter().map(|s| s.to_string()).collect(),
+            all_test_files: ALL_TESTS.iter().map(|s| s.to_string()).collect(),
+            projects: projects(),
+            ..Default::default()
+        }
+    }
+
+    fn score_of(selection: &Selection, file: &str) -> Option<f64> {
+        selection.tests.iter().find(|t| t.file == file).map(|t| t.score)
+    }
+
+    #[test]
+    fn path_affinity_tiers() {
+        let selection = select_impacted_tests(&base_input(&["packages/foo/src/bar.ts"]));
+        assert_eq!(score_of(&selection, "packages/foo/test/bar.test.ts"), Some(85.0));
+        assert_eq!(
+            score_of(&selection, "packages/foo/test/nested/bar.test.ts"),
+            Some(70.0)
+        );
+        assert_eq!(
+            score_of(&selection, "packages/other/test/bar.test.ts"),
+            Some(25.0)
+        );
+        assert_eq!(score_of(&selection, "apps/web/test/bar.test.ts"), Some(25.0));
+        assert_eq!(score_of(&selection, "packages/foo/test/baz.test.ts"), None);
+    }
+
+    #[test]
+    fn skips_generic_basenames() {
+        let selection = select_impacted_tests(&base_input(&["packages/foo/src/index.ts"]));
+        assert!(selection.tests.is_empty());
+    }
+
+    #[test]
+    fn changed_test_recalls_itself_mandatory() {
+        let selection = select_impacted_tests(&base_input(&["packages/foo/test/baz.test.ts"]));
+        assert_eq!(selection.tests.len(), 1);
+        assert!(selection.tests[0].mandatory);
+        assert!(matches!(
+            selection.tests[0].reasons[0],
+            RecallReason::ChangedTest
+        ));
+    }
+
+    #[test]
+    fn fusion_adds_second_channel_bonus() {
+        let graph = GraphInput {
+            reverse: HashMap::from([(
+                "packages/foo/src/widget.ts".to_string(),
+                vec![ReverseEdge {
+                    importer: "apps/web/test/widget.test.ts".to_string(),
+                    names: Names::List(vec!["widget".into()]),
+                    kind: EdgeKind::Import,
+                    reexports: None,
+                }],
+            )]),
+            files: vec![],
+        };
+        let input = PlanSelectionInput {
+            changed_files: vec!["packages/foo/src/widget.ts".to_string()],
+            all_test_files: vec!["apps/web/test/widget.test.ts".to_string()],
+            graph,
+            projects: projects(),
+            ..Default::default()
+        };
+        let selection = select_impacted_tests(&input);
+        assert_eq!(selection.tests.len(), 1);
+        let test = &selection.tests[0];
+        // dependency hop1 = 80; name-mapping cross = 25; fused = 80 + 0.25×25.
+        assert_eq!(test.score, 80.0 + 0.25 * 25.0);
+        let mut kinds: Vec<&str> = test.reasons.iter().map(|r| r.channel()).collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["dependency", "name-mapping"]);
+    }
+
+    #[test]
+    fn build_critical_config_marks_global() {
+        let mut input = base_input(&["package.json"]);
+        input.rule_decisions = vec![RuleDecision {
+            changed_file: "package.json".into(),
+            rule: "build-critical-config".into(),
+            action: Some(RuleAction::Global),
+            ..Default::default()
+        }];
+        let selection = select_impacted_tests(&input);
+        assert!(selection.global);
+        assert!(selection.global_reasons[0].contains("build-critical-config"));
+    }
+
+    #[test]
+    fn custom_rule_recalls_targeted_tests_mandatory_with_hint() {
+        let mut input = base_input(&["config/grafana/x.yml"]);
+        input.all_test_files = vec![
+            "packages/foo/test/dockerfile.test.ts".to_string(),
+            "packages/foo/test/bar.test.ts".to_string(),
+        ];
+        input.rule_decisions = vec![RuleDecision {
+            changed_file: "config/grafana/x.yml".into(),
+            rule: "deploy-config".into(),
+            action: Some(RuleAction::Recall),
+            tests: vec!["packages/foo/test/dockerfile.test.ts".into()],
+            hint: Some("deploy config changed".into()),
+            ..Default::default()
+        }];
+        let selection = select_impacted_tests(&input);
+        assert_eq!(selection.tests.len(), 1);
+        assert_eq!(selection.tests[0].file, "packages/foo/test/dockerfile.test.ts");
+        assert!(selection.tests[0].mandatory);
+        assert_eq!(selection.hints, vec!["deploy config changed".to_string()]);
+    }
+
+    #[test]
+    fn non_source_file_in_project_falls_back_to_project_tests() {
+        let selection = select_impacted_tests(&base_input(&["packages/foo/fixtures/data.json"]));
+        let files: Vec<&str> = selection.tests.iter().map(|t| t.file.as_str()).collect();
+        assert!(files.contains(&"packages/foo/test/bar.test.ts"));
+        assert!(!files.contains(&"packages/other/test/bar.test.ts"));
+        assert!(matches!(
+            &selection.tests[0].reasons[0],
+            RecallReason::Rule { rule } if rule == "project-tests"
+        ));
+    }
+
+    #[test]
+    fn channels_disable_recall_paths() {
+        let mut input = base_input(&["packages/foo/src/bar.ts"]);
+        input.channels = ChannelsInput {
+            name_mapping: Some(false),
+            ..Default::default()
+        };
+        assert!(select_impacted_tests(&input).tests.is_empty());
+
+        let mut input = base_input(&["packages/foo/test/baz.test.ts"]);
+        input.channels = ChannelsInput {
+            changed_test: Some(false),
+            ..Default::default()
+        };
+        assert!(select_impacted_tests(&input).tests.is_empty());
+
+        let mut input = base_input(&["package.json"]);
+        input.channels = ChannelsInput {
+            config_rules: Some(false),
+            ..Default::default()
+        };
+        input.rule_decisions = vec![RuleDecision {
+            changed_file: "package.json".into(),
+            rule: "build-critical-config".into(),
+            action: Some(RuleAction::Global),
+            ..Default::default()
+        }];
+        assert!(!select_impacted_tests(&input).global);
+    }
+
+    #[test]
+    fn weights_override_channel_scores() {
+        let mut input = base_input(&["packages/foo/src/bar.ts"]);
+        input.weights = WeightsInput {
+            name_mapping_same_dir: Some(55.0),
+            name_mapping_cross_pkg: Some(5.0),
+            ..Default::default()
+        };
+        let selection = select_impacted_tests(&input);
+        assert_eq!(score_of(&selection, "packages/foo/test/bar.test.ts"), Some(55.0));
+        assert_eq!(
+            score_of(&selection, "packages/other/test/bar.test.ts"),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn fusion_modes() {
+        let graph = GraphInput {
+            reverse: HashMap::from([(
+                "packages/foo/src/widget.ts".to_string(),
+                vec![ReverseEdge {
+                    importer: "apps/web/test/widget.test.ts".to_string(),
+                    names: Names::List(vec!["widget".into()]),
+                    kind: EdgeKind::Import,
+                    reexports: None,
+                }],
+            )]),
+            files: vec![],
+        };
+        let make = |fusion: FusionInput| PlanSelectionInput {
+            changed_files: vec!["packages/foo/src/widget.ts".to_string()],
+            all_test_files: vec!["apps/web/test/widget.test.ts".to_string()],
+            graph: graph.clone(),
+            projects: projects(),
+            fusion,
+            ..Default::default()
+        };
+        // dependency hop1 = 80, name-mapping cross = 25.
+        assert_eq!(
+            select_impacted_tests(&make(FusionInput::default())).tests[0].score,
+            80.0 + 0.25 * 25.0
+        );
+        assert_eq!(
+            select_impacted_tests(&make(FusionInput {
+                mode: Some("sum".into()),
+                ..Default::default()
+            }))
+            .tests[0]
+                .score,
+            105.0
+        );
+        assert_eq!(
+            select_impacted_tests(&make(FusionInput {
+                mode: Some("max".into()),
+                ..Default::default()
+            }))
+            .tests[0]
+                .score,
+            80.0
+        );
+        assert_eq!(
+            select_impacted_tests(&make(FusionInput {
+                second_channel_factor: Some(0.5),
+                ..Default::default()
+            }))
+            .tests[0]
+                .score,
+            80.0 + 0.5 * 25.0
+        );
+    }
+}

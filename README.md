@@ -47,6 +47,8 @@ Git Diff / Staged / Pre-push Refs
 
 详细模块划分、数据结构与 Vitest 接入契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+> 可选加速：`crates/budget-core/` 提供 Rust 原生内核（NAPI-RS + gitoxide + oxc + rayon），覆盖 git diff、选测打分与预算裁剪等热路径；原生绑定缺失时自动回退到纯 TS 内核，行为完全一致。
+
 ---
 
 ## 3. 计划对外接口

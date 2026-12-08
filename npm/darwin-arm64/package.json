@@ -1,0 +1,23 @@
+{
+  "name": "vitest-plugin-budget-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt native core (darwin-arm64) for vitest-plugin-budget.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "vitest-plugin-budget.darwin-arm64.node",
+  "files": [
+    "vitest-plugin-budget.darwin-arm64.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

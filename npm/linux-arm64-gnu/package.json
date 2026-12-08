@@ -1,0 +1,23 @@
+{
+  "name": "vitest-plugin-budget-linux-arm64-gnu",
+  "version": "0.1.0",
+  "description": "Prebuilt native core (linux-arm64-gnu) for vitest-plugin-budget.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "vitest-plugin-budget.linux-arm64-gnu.node",
+  "files": [
+    "vitest-plugin-budget.linux-arm64-gnu.node"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
