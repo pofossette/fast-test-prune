@@ -845,15 +845,37 @@ describe('planWithinBudget: EMA failure-rate prior', () => {
   it('boosts recently failing tests without changing the estimated durations', () => {
     const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
       failureRates: { 'slow.test.ts': 1 },
+      ranking: { durationExponent: 1 },
     });
-    // slow: 80 × 1.5 = 120 → density 0.3; fast: 80/100 = 0.8. Order by
-    // density keeps fast first, but the boosted score is what gets reported.
+    // With linear density (durationExponent: 1): slow: 80 × 1.5 = 120 →
+    // density 0.3; fast: 80/100 = 0.8. Order by density keeps fast first,
+    // while the boosted score is reported.
     const slow = plan.run.find((t) => t.file === 'slow.test.ts');
     expect(slow?.score).toBeCloseTo(120, 6);
     expect(slow?.density).toBeCloseTo(0.3, 6);
     expect(slow?.estimatedMs).toBe(400);
     const fast = plan.run.find((t) => t.file === 'fast.test.ts');
     expect(fast?.score).toBe(80);
+  });
+
+  it('default damped density (0.2) keeps high-score larger tests ahead of weak tiny ones', () => {
+    const dampedSelection = {
+      global: false,
+      globalReasons: [],
+      changedFiles: ['src/core.ts'],
+      unmatchedFiles: [],
+      hints: [],
+      tests: [
+        { file: 'weak-tiny.test.ts', score: 25, mandatory: false, reasons: [] },
+        { file: 'strong-large.test.ts', score: 90, mandatory: false, reasons: [] },
+      ],
+    };
+    const dampedEstimates: Record<string, number> = {
+      'weak-tiny.test.ts': 100,
+      'strong-large.test.ts': 2000,
+    };
+    const plan = planWithinBudget(dampedSelection, (f) => dampedEstimates[f]!, 100_000);
+    expect(plan.run.map((t) => t.file)).toEqual(['strong-large.test.ts', 'weak-tiny.test.ts']);
   });
 
   it('lets a failing test overtake an equal-score peer in claim order', () => {

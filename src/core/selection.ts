@@ -637,6 +637,9 @@ function applyFailurePrior(score: number, rate: number | undefined, weight: numb
   return score * (1 + weight * Math.min(Math.max(rate, 0), 1));
 }
 
+/** Default duration exponent in density mode (damps cold-start size bias). */
+export const DEFAULT_DURATION_EXPONENT = 0.2;
+
 export function planWithinBudget(
   selection: Selection,
   estimateMs: (file: string) => number,
@@ -644,7 +647,7 @@ export function planWithinBudget(
   options: PlanOptions = {},
 ): BudgetPlan {
   const comparator = comparatorFor(options.ranking?.strategy ?? 'density');
-  const durationExponent = options.ranking?.durationExponent ?? 1;
+  const durationExponent = options.ranking?.durationExponent ?? DEFAULT_DURATION_EXPONENT;
   const pruning = options.pruning ?? {};
   const wallCapMs = options.wallCapMs;
   const priorWeight = options.failurePriorWeight ?? DEFAULT_FAILURE_PRIOR_WEIGHT;

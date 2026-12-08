@@ -193,8 +193,9 @@ export interface RankingOptions {
   /**
    * Exponent applied to `estimatedMs` in `density` mode:
    * `density = score / Math.max(estimatedMs ** durationExponent, 1)`.
-   * Default 1.0 (linear). Values in (0, 1) (e.g. 0.5) damp the penalty on
-   * large integration/cold-start test files so high-confidence hits stay in budget.
+   * Default 0.2: keeps same-score fail-fast ordering while preventing large
+   * integration/cold-start test files from being buried under weak tiny hits.
+   * Pass `1` for strict linear `score / estimatedMs`.
    */
   durationExponent?: number;
 }

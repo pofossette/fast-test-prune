@@ -54,9 +54,15 @@ fn comparator_for(strategy: &str) -> Comparator {
     }
 }
 
+/// Default duration exponent in density mode (mirrors TS DEFAULT_DURATION_EXPONENT).
+const DEFAULT_DURATION_EXPONENT: f64 = 0.2;
+
 pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     let comparator = comparator_for(input.ranking.strategy.as_deref().unwrap_or("density"));
-    let duration_exponent = input.ranking.duration_exponent.unwrap_or(1.0);
+    let duration_exponent = input
+        .ranking
+        .duration_exponent
+        .unwrap_or(DEFAULT_DURATION_EXPONENT);
     let pruning = &input.pruning;
     let prior_weight = input
         .failure_prior_weight

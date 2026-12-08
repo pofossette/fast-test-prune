@@ -76,9 +76,9 @@ function ablationVariants() {
   for (const strategy of ['score', 'duration']) {
     variants.push({ name: `rank-${strategy}`, ranking: { strategy } });
   }
-  for (const durationExponent of [0.5, 0.35, 0.2, 0.15]) {
+  for (const durationExponent of [1, 0.5, 0.35, 0.15]) {
     variants.push({
-      name: `rank-damped-${durationExponent}`,
+      name: durationExponent === 1 ? 'rank-linear' : `rank-damped-${durationExponent}`,
       ranking: { strategy: 'density', durationExponent },
     });
   }
@@ -180,7 +180,8 @@ function parseArgs(argv) {
  * `module`, or `src/index` fallback into source files present in `universe`.
  */
 function buildWorkspacePackageMap(repoRoot, universe) {
-  const pkgMap = new Map();
+  const exactMap = new Map();
+  const wildcardRules = [];
   const pickTarget = (entry) => {
     if (typeof entry === 'string') return entry;
     if (entry && typeof entry === 'object') {
@@ -197,8 +198,8 @@ function buildWorkspacePackageMap(repoRoot, universe) {
     // Map dist/build outputs back to src/ when evaluating unbuilt clones.
     const candidates = [
       joined,
-      joined.replace(/\/(dist|build|lib)\//, '/src/').replace(/\.(mjs|cjs|js)$/, ''),
-      joined.replace(/\.(mjs|cjs|js)$/, ''),
+      joined.replace(/\/(dist|build|lib)\//, '/src/').replace(/\.(mjs|cjs|js|d\.ts)$/, ''),
+      joined.replace(/\.(mjs|cjs|js|d\.ts)$/, ''),
     ];
     for (const c of candidates) {
       const hit = resolutionCandidates(c).find((cand) => universe.has(cand));
@@ -221,32 +222,58 @@ function buildWorkspacePackageMap(repoRoot, universe) {
     const exps = pkg.exports;
     if (typeof exps === 'string') {
       const hit = resolveInPkg(pkgDir, exps);
-      if (hit) pkgMap.set(pkg.name, hit);
+      if (hit) exactMap.set(pkg.name, hit);
     } else if (exps && typeof exps === 'object') {
       for (const [sub, target] of Object.entries(exps)) {
         if (!sub.startsWith('.')) continue;
         const resolved = pickTarget(target);
-        if (!resolved || resolved.includes('*')) continue;
+        if (!resolved) continue;
         const spec = sub === '.' ? pkg.name : `${pkg.name}/${sub.slice(2)}`;
+        if (spec.includes('*') && resolved.includes('*')) {
+          const star = spec.indexOf('*');
+          wildcardRules.push({
+            prefix: spec.slice(0, star),
+            suffix: spec.slice(star + 1),
+            pkgDir,
+            target: resolved,
+          });
+          continue;
+        }
+        if (resolved.includes('*')) continue;
         const hit = resolveInPkg(pkgDir, resolved);
-        if (hit) pkgMap.set(spec, hit);
+        if (hit) exactMap.set(spec, hit);
       }
     }
-    if (!pkgMap.has(pkg.name)) {
+    if (!exactMap.has(pkg.name)) {
       const fallback =
         (typeof pkg.module === 'string' && resolveInPkg(pkgDir, pkg.module)) ||
         (typeof pkg.main === 'string' && resolveInPkg(pkgDir, pkg.main)) ||
         resolveInPkg(pkgDir, 'src/index');
-      if (fallback) pkgMap.set(pkg.name, fallback);
+      if (fallback) exactMap.set(pkg.name, fallback);
     }
   }
-  return pkgMap;
+  return (specifier) => {
+    const exact = exactMap.get(specifier);
+    if (exact !== undefined) return exact;
+    for (const rule of wildcardRules) {
+      if (
+        specifier.startsWith(rule.prefix) &&
+        specifier.endsWith(rule.suffix) &&
+        specifier.length >= rule.prefix.length + rule.suffix.length
+      ) {
+        const captured = specifier.slice(rule.prefix.length, specifier.length - rule.suffix.length);
+        const hit = resolveInPkg(rule.pkgDir, rule.target.replace(/\*/g, captured));
+        if (hit !== undefined) return hit;
+      }
+    }
+    return undefined;
+  };
 }
 
 /**
- * Resolver factory for the temp clone: relative specifiers + tsconfig paths
- * (read from the checked-out base), zero-install workspace package.json
- * exports, plus bare package specifiers resolved through node_modules.
+ * Resolver factory for the temp clone: relative specifiers + root & sub-package
+ * tsconfig paths, zero-install workspace package.json exports (incl. wildcards),
+ * plus bare package specifiers resolved through node_modules.
  */
 function makeResolverFactory(originalRoot) {
   const originalReal = realpathSync(originalRoot).replace(/\\/g, '/');
@@ -261,12 +288,26 @@ function makeResolverFactory(originalRoot) {
         tsconfigPaths: findTsconfigPaths(repoRoot, repoRoot),
       },
     ];
+    for (const file of universe) {
+      if (!file.endsWith('/tsconfig.json') || file.split('/').length > 4) continue;
+      const pkgDir = dirname(file);
+      const tsconfigPaths = findTsconfigPaths(join(repoRoot, pkgDir), repoRoot);
+      if (tsconfigPaths) {
+        contexts.push({
+          name: pkgDir,
+          root: join(repoRoot, pkgDir),
+          rootPrefix: `${pkgDir}/`,
+          aliases: [],
+          tsconfigPaths,
+        });
+      }
+    }
     const inner = createResolver(repoRoot, contexts, universe);
-    const workspaceMap = buildWorkspacePackageMap(repoRoot, universe);
+    const resolveWorkspace = buildWorkspacePackageMap(repoRoot, universe);
     const cloneReal = cloneRealOf(repoRoot);
     const requires = new Map();
     const resolvePackageTranslated = (importer, specifier) => {
-      const wsHit = workspaceMap.get(specifier);
+      const wsHit = resolveWorkspace(specifier);
       if (wsHit !== undefined) return wsHit;
       try {
         const dir = join(repoRoot, dirname(importer));
