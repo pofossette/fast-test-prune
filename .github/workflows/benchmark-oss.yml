@@ -1,0 +1,91 @@
+name: OSS Benchmark Replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      grep:
+        description: "git log --grep filter"
+        required: false
+        default: "fix"
+      limit:
+        description: "Max commits per repo"
+        required: false
+        default: "15"
+      budgets:
+        description: "Comma-separated budget tiers"
+        required: false
+        default: "10s,15s,30s"
+      ablation:
+        description: "Run channel/fusion/ranking ablation variants"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - honojs/hono
+          - colinhacks/zod
+          - pmndrs/zustand
+          - vitest-dev/vitest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fast-test-prune
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: fast-test-prune/pnpm-lock.yaml
+
+      - name: Build fast-test-prune
+        working-directory: fast-test-prune
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Shallow-clone ${{ matrix.repo }}
+        run: git clone --depth=250 https://github.com/${{ matrix.repo }}.git target-repo
+
+      - name: Run historical replay benchmark
+        working-directory: fast-test-prune
+        shell: bash
+        run: |
+          SAFE_NAME=$(echo "${{ matrix.repo }}" | tr '/' '-')
+          ABLATION_FLAG=""
+          if [ "${{ inputs.ablation }}" != "false" ]; then
+            ABLATION_FLAG="--ablation"
+          fi
+          mkdir -p reports
+          node scripts/benchmark-replay.mjs \
+            --repo ../target-repo \
+            --grep "${{ inputs.grep || 'fix' }}" \
+            --limit "${{ inputs.limit || '15' }}" \
+            --budgets "${{ inputs.budgets || '10s,15s,30s' }}" \
+            $ABLATION_FLAG \
+            --out "reports/${SAFE_NAME}.md"
+          node scripts/benchmark-replay.mjs \
+            --repo ../target-repo \
+            --grep "${{ inputs.grep || 'fix' }}" \
+            --limit "${{ inputs.limit || '15' }}" \
+            --budgets "${{ inputs.budgets || '10s,15s,30s' }}" \
+            $ABLATION_FLAG \
+            --out "reports/${SAFE_NAME}.json"
+          {
+            echo "## ${{ matrix.repo }}"
+            echo ""
+            cat "reports/${SAFE_NAME}.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oss-benchmark-${{ strategy.job-index }}
+          path: fast-test-prune/reports/
