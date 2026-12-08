@@ -1,4 +1,4 @@
-# Agent entry: vitest-plugin-budget
+# Agent entry: fast-test-prune
 
 Vitest plugin for budget-based test selection and risk-density fail-fast
 ordering. Humans start at [README.md](README.md); architecture details live in
@@ -45,16 +45,17 @@ Single test file: `pnpm exec vitest run test/<file>.test.ts`.
 
 ## Layout
 
-- `src/core/` — pure planner: diff, parser, import graph, selection, state,
-  explain-trace formatting.
+- `src/core/` — pure planner: diff, parser, import graph, selection,
+  co-change, state, explain-trace formatting.
 - `src/native/` — optional NAPI-RS binding: platform loader with TS fallback
   (`binding.ts`) and rule pre-matching / Map↔object bridging (`bridge.ts`).
-- `crates/budget-core/` — Rust native core (NAPI-RS + gix + oxc + rayon +
-  bincode). Ports `selectImpactedTests` / `planWithinBudget` / git diff /
-  module parsing; the TS core stays the reference implementation.
+- `crates/fast-test-prune-core/` — Rust native core (NAPI-RS + gix + oxc +
+  rayon + bincode). Ports `selectImpactedTests` / `planWithinBudget` / git
+  diff / module parsing / co-change; the TS core stays the reference
+  implementation.
 - `src/adapter/` — Vitest integration: plugin entry, sequencer, reporter,
   session, resolver (`vitest/node` types only here).
-- `src/cli.ts` — `vitest-budget` bin: standalone `--explain` runner that
+- `src/cli.ts` — `fast-test-prune` bin: standalone `--explain` runner that
   bypasses Vitest's CLI parser.
 - `test/` — vitest unit/integration tests; `test/helpers/` holds shared
   doubles (not a test glob).

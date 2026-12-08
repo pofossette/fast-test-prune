@@ -42,6 +42,21 @@ export interface ParsedModule {
   imports: ParsedImport[];
   /** Exported names; contains 'default' when a default export exists. */
   exports: Set<string>;
+  /**
+   * Relative/package path string literals (excluding import specifiers) —
+   * weak `path-literal` edge candidates for test files.
+   */
+  pathLiterals: string[];
+}
+
+/**
+ * A top-level statement span with the exported symbols it declares
+ * (empty = private statement). Offsets are char positions in the source.
+ */
+export interface TopLevelSpan {
+  start: number;
+  end: number;
+  exports: string[];
 }
 
 // ── Narrowing helpers ─────────────────────────────────────────────────
@@ -71,6 +86,26 @@ function stringLiteralValue(
 
 const MOCK_OBJECTS = new Set(['vi', 'jest']);
 const MOCK_METHODS = new Set(['mock', 'doMock', 'importActual', 'importMock']);
+
+/** A string literal that looks like a relative or package path. */
+function isPathLiteral(value: string): boolean {
+  if (value.length < 3 || value.length > 200) return false;
+  if (value.includes('://') || /\s/.test(value)) return false;
+  return value.startsWith('./') || value.startsWith('../') || value.includes('/');
+}
+
+function parseProgram(content: string, filename: string): Program | null {
+  try {
+    const result = parseSync(filename, content, {
+      sourceType: 'module',
+      // Parse everything, even non-TS files; errors are non-fatal for us.
+      preserveParens: false,
+    });
+    return result.program;
+  } catch {
+    return null;
+  }
+}
 
 // ── Pattern helpers for export name collection ────────────────────────
 
@@ -137,19 +172,12 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
   const imports: ParsedImport[] = [];
   const exports = new Set<string>();
 
-  let program: Program;
-  try {
-    const result = parseSync(filename, content, {
-      sourceType: 'module',
-      // Parse everything, even non-TS files; errors are non-fatal for us.
-      preserveParens: false,
-    });
-    program = result.program;
-  } catch {
+  const program = parseProgram(content, filename);
+  if (program === null) {
     // Unparsable file: no edges. Callers fail open (treat changed files as
     // fully-touched), so dropping edges here is safe — it only affects the
     // recall of *other* files' changes via this module.
-    return { imports: [], exports: new Set() };
+    return { imports: [], exports: new Set(), pathLiterals: [] };
   }
 
   for (const stmt of program.body) {
@@ -216,7 +244,9 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
     }
   }
 
-  // Whole-AST walk for dynamic import() and vi.mock()/vi.importActual().
+  // Whole-AST walk for dynamic import() and vi.mock()/vi.importActual(),
+  // also collecting path-like string literals (weak-edge candidates).
+  const literals = new Set<string>();
   const visit = (node: Node): void => {
     if (node.type === 'ImportExpression') {
       const specifier = stringLiteralValue(node.source);
@@ -240,6 +270,8 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
           imports.push({ specifier, names: '*', kind: 'mock' });
         }
       }
+    } else if (node.type === 'Literal' && typeof node.value === 'string') {
+      if (isPathLiteral(node.value)) literals.add(node.value);
     }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
@@ -251,12 +283,47 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
   };
   visit(program);
 
-  return { imports, exports };
+  // Path literals exclude the module specifiers themselves (those are
+  // already static/dynamic/mock edges).
+  const specifiers = new Set(imports.map((i) => i.specifier));
+  const pathLiterals = [...literals].filter((literal) => !specifiers.has(literal));
+
+  return { imports, exports, pathLiterals };
 }
 
 /** Names a module exports; 'default' included when it has a default export. */
 export function extractExportedSymbols(content: string, filename = 'module.ts'): Set<string> {
   return parseModule(content, filename).exports;
+}
+
+/**
+ * Top-level statement spans ([start, end] char offsets) with the exported
+ * symbols each statement declares. Used by AST-span diff attribution:
+ * intersecting diff hunk line ranges with these spans attributes touched
+ * exports precisely instead of scanning identifiers loosely. Returns an
+ * empty list when the file is unparsable (callers fail open).
+ */
+export function topLevelStatementSpans(content: string, filename = 'module.ts'): TopLevelSpan[] {
+  const program = parseProgram(content, filename);
+  if (program === null) return [];
+  const spans: TopLevelSpan[] = [];
+  for (const stmt of program.body) {
+    const exports = new Set<string>();
+    switch (stmt.type) {
+      case 'ExportNamedDeclaration':
+        if (stmt.declaration !== null) {
+          collectDeclarationNames(stmt.declaration, exports);
+        } else {
+          for (const spec of stmt.specifiers) exports.add(moduleExportName(spec.exported));
+        }
+        break;
+      case 'ExportDefaultDeclaration':
+        exports.add('default');
+        break;
+    }
+    spans.push({ start: stmt.start, end: stmt.end, exports: [...exports] });
+  }
+  return spans;
 }
 
 // ── Touched-symbol attribution from a unified diff ────────────────────
@@ -294,4 +361,62 @@ export function extractTouchedExportedSymbols(
     if (exportedSymbols.has(word)) touched.add(word);
   }
   return touched.size > 0 ? touched : null;
+}
+
+const HUNK_HEADER_RE = /^@@\s*-\d+(?:,\d+)?\s*\+(\d+)(?:,(\d+))?\s*@@/;
+
+/**
+ * AST-span diff attribution: intersect the diff's added-line ranges with the
+ * top-level statement spans of the *new* file. A hunk touching a private
+ * top-level statement fails open (null — a touched private helper or import
+ * line can alter any exported caller); hunks touching exported statements
+ * contribute exactly their declared exports. Returns undefined when no span
+ * is intersected at all — the caller falls back to the loose identifier
+ * scan.
+ */
+export function extractTouchedBySpans(
+  diffText: string,
+  content: string,
+  spans: readonly TopLevelSpan[],
+): Set<string> | null | undefined {
+  if (diffText === '' || spans.length === 0) return undefined;
+
+  // Char offset of each line start (1-based lines).
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === '\n') lineStarts.push(i + 1);
+  }
+  const lineRange = (startLine: number, count: number): [number, number] | undefined => {
+    if (count <= 0) return undefined;
+    const first = lineStarts[startLine - 1];
+    const lastStart = lineStarts[startLine + count - 1 - 1];
+    if (first === undefined || lastStart === undefined) return undefined;
+    const nextLineStart = lineStarts[startLine + count - 1];
+    const end = nextLineStart ?? content.length;
+    return [first, end];
+  };
+
+  let sawHunk = false;
+  let sawIntersection = false;
+  const touched = new Set<string>();
+  for (const line of diffText.split('\n')) {
+    const match = HUNK_HEADER_RE.exec(line);
+    if (!match) continue;
+    sawHunk = true;
+    const startLine = Number(match[1]);
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    const range = lineRange(startLine, count);
+    if (range === undefined) continue;
+    const [rangeStart, rangeEnd] = range;
+    for (const span of spans) {
+      if (span.start < rangeEnd && rangeStart < span.end) {
+        sawIntersection = true;
+        // Private top-level statement touched: cannot attribute — fail open.
+        if (span.exports.length === 0) return null;
+        for (const name of span.exports) touched.add(name);
+      }
+    }
+  }
+  if (!sawHunk || !sawIntersection) return undefined;
+  return touched;
 }

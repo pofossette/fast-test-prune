@@ -1,4 +1,8 @@
-export { type VitestBudgetPlugin, vitestBudget } from './adapter/plugin.js';
+export {
+  fastTestPrune,
+  type VitestBudgetPlugin,
+  vitestBudget,
+} from './adapter/plugin.js';
 export { BudgetReporter } from './adapter/reporter.js';
 export {
   type AliasEntry,
@@ -19,6 +23,14 @@ export {
 } from './adapter/session.js';
 
 // Core, vitest-free building blocks (usable for offline backtests).
+export {
+  type CoChangeOptions,
+  type CoChangeOutput,
+  computeCoChange,
+  computeCoChangeCached,
+  loadCoChangeCache,
+  saveCoChangeCache,
+} from './core/cochange.js';
 export {
   type DiffFiles,
   type DiffWithPatch,
@@ -52,16 +64,21 @@ export {
   graphFromCache,
   loadGraphCache,
   mergeRuntimeEdges,
+  PARSEABLE_RE,
   resolutionCandidates,
   saveGraphCache,
+  staticReachableFrom,
   updateGraphCache,
 } from './core/graph.js';
 export {
   extractExportedSymbols,
+  extractTouchedBySpans,
   extractTouchedExportedSymbols,
   type ParsedImport,
   type ParsedModule,
   parseModule,
+  type TopLevelSpan,
+  topLevelStatementSpans,
 } from './core/parser.js';
 export {
   type AssociationRule,
@@ -87,6 +104,7 @@ export {
 } from './core/state.js';
 export {
   type BudgetPlan,
+  type CoChangeTarget,
   type EdgeKind,
   formatReason,
   type ImportGraph,

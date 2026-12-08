@@ -1,7 +1,7 @@
 /**
  * Explain-trace formatting: renders a selection + budget plan as the
  * human-readable trace shared by the sequencer's `--explain` output and the
- * `vitest-budget` CLI. Pure core — no vitest imports.
+ * `fast-test-prune` CLI. Pure core — no vitest imports.
  */
 
 import type { BudgetPlan, Selection } from './types.js';
@@ -16,7 +16,7 @@ export interface ExplainTraceInput {
 
 export function formatExplainTrace(input: ExplainTraceInput): string[] {
   const { mode, selection, plan, budgetMs } = input;
-  const lines: string[] = [`[vitest-budget:explain] mode=${mode} budget=${budgetMs ?? 'n/a'}ms`];
+  const lines: string[] = [`[fast-test-prune:explain] mode=${mode} budget=${budgetMs ?? 'n/a'}ms`];
   if (selection === null) {
     lines.push('  no selection (inactive)');
   } else if (selection.global) {

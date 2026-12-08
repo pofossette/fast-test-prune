@@ -12,7 +12,9 @@ export type EdgeKind =
   | 'dynamic'
   | 'mock'
   /** Edge observed at runtime (e.g. via importDurations); symbol names unknowable. */
-  | 'runtime';
+  | 'runtime'
+  /** Weak edge from a path string literal found in a test file. */
+  | 'path-literal';
 
 export interface ReverseEdge {
   /** Repo-relative importing file. */
@@ -42,6 +44,9 @@ export type RecallReason =
   | { kind: 'changed-test' }
   | { kind: 'name-mapping'; source: RepoPath }
   | { kind: 'dependency'; source: RepoPath; hops: number; symbolFiltered: boolean }
+  | { kind: 'runtime-only'; source: RepoPath }
+  | { kind: 'path-literal'; source: RepoPath }
+  | { kind: 'co-change'; source: RepoPath }
   | { kind: 'rule'; rule: string };
 
 export interface SelectedTest {
@@ -72,11 +77,23 @@ export interface RankedTest extends SelectedTest {
   density: number;
 }
 
+/** A capped git co-change edge: source file → co-changing target. */
+export interface CoChangeTarget {
+  target: RepoPath;
+  /** Asymmetric smoothed confidence in [0, 1); scales the channel score. */
+  confidence: number;
+}
+
 export interface BudgetPlan {
   run: RankedTest[];
   pruned: RankedTest[];
   estimatedTotalMs: number;
   budgetMs: number;
+  /**
+   * Wall-clock estimate: startupMs + max(maxFileMs, sumMs / workers).
+   * Present when parallelism info was supplied to `planWithinBudget`.
+   */
+  estimatedWallMs?: number;
 }
 
 // ── Selection tuning (all optional; defaults preserve prior behavior) ──
@@ -94,6 +111,17 @@ export interface RecallChannels {
    * including build-critical config → global full-suite. Default true.
    */
   configRules?: boolean;
+  /**
+   * Isolated low-weight channel for runtime-observed edges (importDurations
+   * write-back). Runtime edges never join dependency traversal; they only
+   * recall their observers when the runtime target itself changed.
+   * Default true.
+   */
+  runtimeOnly?: boolean;
+  /** Weak edges from path string literals in test files. Default true. */
+  pathLiteral?: boolean;
+  /** Capped git co-change recall. Default true. */
+  coChange?: boolean;
 }
 
 /** Per-channel score weights (defaults in parentheses). */
@@ -112,16 +140,24 @@ export interface RecallWeights {
   dependencyHopDecay?: number;
   /** Default score for rule-recalled tests (70). */
   configRule?: number;
+  /** Runtime-only recall score (40). */
+  runtimeOnly?: number;
+  /** Path-literal recall score (40). */
+  pathLiteral?: number;
+  /** Co-change base score, scaled by confidence (60). */
+  coChange?: number;
 }
 
 /** How multi-channel evidence for one test fuses into a single score. */
 export interface ScoreFusion {
   /**
-   * - `sublinear` (default): top channel + secondChannelFactor × second channel
+   * - `noisy-or` (default): 100 × (1 - ∏(1 - min(0.99, s/100))) — independent
+   *   evidence channels combine probabilistically
+   * - `sublinear`: top channel + secondChannelFactor × second channel
    * - `sum`: all channel scores added
    * - `max`: top channel only
    */
-  mode?: 'sublinear' | 'sum' | 'max';
+  mode?: 'noisy-or' | 'sublinear' | 'sum' | 'max';
   /** Second-channel weight for `sublinear` mode. Default 0.25. */
   secondChannelFactor?: number;
 }
@@ -186,6 +222,12 @@ export function formatReason(reason: RecallReason): string {
       return `name:${reason.source}`;
     case 'dependency':
       return `dep:${reason.source}(${reason.hops}hop${reason.symbolFiltered ? ',symbol' : ''})`;
+    case 'runtime-only':
+      return `runtime:${reason.source}`;
+    case 'path-literal':
+      return `literal:${reason.source}`;
+    case 'co-change':
+      return `cochange:${reason.source}`;
     case 'rule':
       return `rule:${reason.rule}`;
   }

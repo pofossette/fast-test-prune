@@ -32,7 +32,7 @@ jobs:
       # Build the native core for the host so test/native.test.ts exercises
       # the Rust↔TS parity suite (the session then prefers the native path).
       - name: Build native core (host target)
-        run: pnpm exec napi build --release --platform --cargo-cwd crates/budget-core --js false
+        run: pnpm exec napi build --release --platform --cargo-cwd crates/fast-test-prune-core --js false
       - run: pnpm test
       - run: pnpm check:docs
       - run: pnpm check:pack
@@ -53,7 +53,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-14 }
+          # macos-latest (arm64) builds the aarch64 target natively;
+          # macos-13 (x64) is kept for the x86_64 target — `macos-14` is
+          # not supported on this runner pool.
+          - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-13 }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
@@ -73,10 +76,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Add Rust target (${{ matrix.target }})
+        run: rustup target add ${{ matrix.target }}
+
       - run: pnpm install --frozen-lockfile
 
       - name: Build native binding (${{ matrix.target }})
-        run: pnpm exec napi build --release --platform --target ${{ matrix.target }} --cargo-cwd crates/budget-core --js false
+        run: pnpm exec napi build --release --platform --target ${{ matrix.target }} --cargo-cwd crates/fast-test-prune-core --js false
 
       - uses: actions/upload-artifact@v4
         with:

@@ -19,7 +19,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { extractExportedSymbols, extractTouchedExportedSymbols } from './parser.js';
+import {
+  extractExportedSymbols,
+  extractTouchedBySpans,
+  extractTouchedExportedSymbols,
+  topLevelStatementSpans,
+} from './parser.js';
 
 export interface DiffFiles {
   /** Added/copied/modified/renamed-to files that exist on disk. */
@@ -327,8 +332,8 @@ export interface TrackedFiles {
   allFiles: string[];
 }
 
-const SOURCE_RE = /\.(?:tsx?|jsx?|mjs)$/;
-const TEST_RE = /\.(?:test|spec)\.(?:tsx?|jsx?|mjs)$/;
+const SOURCE_RE = /\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const TEST_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 export function isTestFile(path: string): boolean {
   return TEST_RE.test(path);
@@ -392,6 +397,12 @@ export function snapshotTrackedFiles(
  * Touched exported symbols per changed TS file (null = cannot attribute,
  * fail open). Uses `git diff -U0` over the given diff options.
  *
+ * Attribution is AST-span based first: diff hunk line ranges are intersected
+ * with the new file's top-level statement spans (`extractTouchedBySpans`),
+ * failing open (null) on touched private top-level statements; when no span
+ * is intersected (e.g. import-line-only changes) the loose identifier scan
+ * (`extractTouchedExportedSymbols`) takes over.
+ *
  * `exportsOf` optionally supplies a file's current exported symbols from the
  * graph cache (populated by `updateGraphCache`), avoiding a full re-parse of
  * every changed file on warm runs; files it misses are parsed from disk.
@@ -408,7 +419,7 @@ export function touchedSymbolsOf(
   patchByFile?: ReadonlyMap<string, string>,
 ): Map<string, Set<string> | null> {
   const touched = new Map<string, Set<string> | null>();
-  const tsFiles = changedFiles.filter((f) => /\.tsx?$/.test(f) && existsSync(resolve(repoRoot, f)));
+  const tsFiles = changedFiles.filter((f) => SOURCE_RE.test(f) && existsSync(resolve(repoRoot, f)));
   if (tsFiles.length === 0) return touched;
 
   let perFile: ReadonlyMap<string, string>;
@@ -446,17 +457,20 @@ export function touchedSymbolsOf(
   for (const file of tsFiles) {
     const text = perFile.get(file);
     if (text === undefined) continue;
-    let exported = exportsOf?.(file);
-    if (exported === undefined) {
-      let content: string;
-      try {
-        content = readFileSync(resolve(repoRoot, file), 'utf8');
-      } catch {
-        continue;
-      }
-      exported = extractExportedSymbols(content, file);
+    let content: string;
+    try {
+      content = readFileSync(resolve(repoRoot, file), 'utf8');
+    } catch {
+      continue;
     }
-    touched.set(file, extractTouchedExportedSymbols(text, exported));
+    const exported = exportsOf?.(file) ?? extractExportedSymbols(content, file);
+    // AST-span attribution first; fall back to the loose identifier scan
+    // when no top-level span intersects any hunk.
+    const bySpans = extractTouchedBySpans(text, content, topLevelStatementSpans(content, file));
+    touched.set(
+      file,
+      bySpans === undefined ? extractTouchedExportedSymbols(text, exported) : bySpans,
+    );
   }
   return touched;
 }

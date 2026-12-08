@@ -81,12 +81,29 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
         })
         .cloned()
         .collect();
-    ranked.retain(|t| !is_protected(t) && !pruning.min_score.is_some_and(|min| t.score < min));
+    // Single-file wall-clock cap: one file cannot be split across workers, so
+    // a non-mandatory test whose estimate alone exceeds the remaining wall
+    // budget can never fit and is pruned up front.
+    let dropped_by_wall: Vec<RankedTest> = ranked
+        .iter()
+        .filter(|t| {
+            !is_protected(t)
+                && !pruning.min_score.is_some_and(|min| t.score < min)
+                && input.wall_cap_ms.is_some_and(|cap| t.estimated_ms > cap)
+        })
+        .cloned()
+        .collect();
+    ranked.retain(|t| {
+        !is_protected(t)
+            && !pruning.min_score.is_some_and(|min| t.score < min)
+            && !input.wall_cap_ms.is_some_and(|cap| t.estimated_ms > cap)
+    });
     let mut optional = ranked;
     optional.sort_by(comparator);
 
     let mut run: Vec<RankedTest> = mandatory;
     let mut pruned: Vec<RankedTest> = dropped_by_score;
+    pruned.extend(dropped_by_wall);
     let mut total: f64 = run.iter().map(|t| t.estimated_ms).sum();
     // maxTests is a hard cap on selected files; protected tests are exempt
     // (mandatory means never pruned) but count toward the cap.
@@ -96,9 +113,19 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
 
     let mut index = 0usize;
     // Per-project reserves claim their slots before the global budget fills.
+    // Already-selected mandatory tests count toward their project's quota,
+    // and a reserve never pushes the total past the budget.
     if pruning.per_project_min.is_some_and(|min| min > 0) {
         let per_project_min = pruning.per_project_min.unwrap_or(0);
         let mut reserved: std::collections::HashMap<String, usize> = Default::default();
+        for taken in &run {
+            let project = input
+                .project_buckets
+                .get(&taken.file)
+                .cloned()
+                .unwrap_or_else(|| default_bucket_of(&taken.file));
+            *reserved.entry(project).or_insert(0) += 1;
+        }
         let mut rest: Vec<RankedTest> = Vec::new();
         for test in optional.into_iter() {
             let project = input
@@ -107,7 +134,10 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
                 .cloned()
                 .unwrap_or_else(|| default_bucket_of(&test.file));
             let count = reserved.get(&project).copied().unwrap_or(0);
-            if count < per_project_min && !cap_reached(run.len()) {
+            if count < per_project_min
+                && !cap_reached(run.len())
+                && total + test.estimated_ms <= input.budget_ms
+            {
                 reserved.insert(project, count + 1);
                 total += test.estimated_ms;
                 run.push(test);
@@ -140,11 +170,22 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     // invested second runs in the first second, under the default density
     // strategy).
     run.sort_by(comparator);
+    // Wall-clock estimate: Vitest spreads files across workers, so the wall
+    // time is startup overhead plus the worse of the slowest single file and
+    // the summed durations divided across the workers.
+    let estimated_wall_ms = input.workers.map(|workers| {
+        let max_file_ms = run
+            .iter()
+            .map(|t| t.estimated_ms)
+            .fold(0.0f64, f64::max);
+        input.startup_ms.unwrap_or(0.0) + max_file_ms.max(total / workers.max(1.0))
+    });
     BudgetPlan {
         run,
         pruned,
         estimated_total_ms: total,
         budget_ms: input.budget_ms,
+        estimated_wall_ms,
     }
 }
 
@@ -224,6 +265,51 @@ mod tests {
         assert_eq!(files[0], "fast.test.ts");
         assert_eq!(pruned_files_sorted(&plan), vec!["mid.test.ts", "slow.test.ts"]);
         assert_eq!(plan.estimated_total_ms, 5100.0);
+    }
+
+    #[test]
+    fn wall_cap_prunes_single_files_that_can_never_fit() {
+        // slow.test.ts (9000ms) alone exceeds the 8000ms wall cap: one file
+        // cannot be split across workers, so it is pruned up front even with
+        // a huge summed budget.
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection: no_mandatory(),
+            estimates: estimates(),
+            budget_ms: 100_000.0,
+            wall_cap_ms: Some(8_000.0),
+            ..Default::default()
+        });
+        let files = run_files(&plan);
+        assert!(files.contains(&"fast.test.ts"));
+        assert!(files.contains(&"mid.test.ts"));
+        assert!(!files.contains(&"slow.test.ts"));
+    }
+
+    #[test]
+    fn wall_cap_does_not_touch_mandatory_tests() {
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection: selection(),
+            estimates: estimates(),
+            budget_ms: 100_000.0,
+            wall_cap_ms: Some(1_000.0),
+            ..Default::default()
+        });
+        assert!(run_files(&plan).contains(&"must.test.ts"));
+    }
+
+    #[test]
+    fn estimated_wall_ms_uses_startup_and_workers() {
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection: selection(),
+            estimates: estimates(),
+            budget_ms: 100_000.0,
+            workers: Some(4.0),
+            startup_ms: Some(2_000.0),
+            ..Default::default()
+        });
+        // run: must(5000) + slow(9000) + fast(100) + mid(300) = 14400;
+        // wall = 2000 + max(9000, 14400/4=3600) = 11000.
+        assert_eq!(plan.estimated_wall_ms, Some(11_000.0));
     }
 
     #[test]
@@ -311,7 +397,7 @@ mod tests {
                 ("packages/a/y.test.ts".to_string(), 600.0),
                 ("packages/b/z.test.ts".to_string(), 600.0),
             ]),
-            budget_ms: 650.0,
+            budget_ms: 1_250.0,
             pruning: PruningInput {
                 per_project_min: Some(1),
                 ..Default::default()
@@ -319,6 +405,39 @@ mod tests {
             ..Default::default()
         });
         assert!(run_files(&plan).contains(&"packages/b/z.test.ts"));
+    }
+
+    #[test]
+    fn per_project_min_counts_mandatory_toward_quota_and_respects_budget() {
+        let selection = Selection {
+            tests: vec![
+                test("packages/a/must.test.ts", 10.0, true),
+                test("packages/a/x.test.ts", 90.0, false),
+                test("packages/b/z.test.ts", 80.0, false),
+            ],
+            ..Default::default()
+        };
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection,
+            estimates: std::collections::HashMap::from([
+                ("packages/a/must.test.ts".to_string(), 500.0),
+                ("packages/a/x.test.ts".to_string(), 600.0),
+                ("packages/b/z.test.ts".to_string(), 600.0),
+            ]),
+            // must(500) + z(600) fits 1100; x(600) would break the budget.
+            budget_ms: 1_150.0,
+            pruning: PruningInput {
+                per_project_min: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let files = run_files(&plan);
+        // The mandatory test already fills packages/a's quota → x is not
+        // reserved; z wins packages/b's slot within budget.
+        assert!(files.contains(&"packages/a/must.test.ts"));
+        assert!(files.contains(&"packages/b/z.test.ts"));
+        assert!(!files.contains(&"packages/a/x.test.ts"));
     }
 
     #[test]

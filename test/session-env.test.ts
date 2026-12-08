@@ -66,7 +66,7 @@ describe('BudgetSession diff env propagation', () => {
     captured.getChangedFilesWithPatch.length = 0;
     captured.touchedSymbolsOf.length = 0;
 
-    repo = mkdtempSync(join(tmpdir(), 'vitest-budget-env-'));
+    repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-env-'));
     git(['init', '--quiet', '-b', 'main']);
     git(['config', 'user.email', 'test@example.com']);
     git(['config', 'user.name', 'Test']);

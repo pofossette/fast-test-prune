@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * `vitest-budget` CLI: runs the pure core planner against the current
+ * `fast-test-prune` CLI: runs the pure core planner against the current
  * working directory and prints the explain trace — without going through
  * Vitest's CLI parser (which rejects unknown flags like `--explain`).
  *
- *   vitest-budget --explain [--budget 15s] [--base <ref>] [--head <ref>] [--staged]
+ *   fast-test-prune --explain [--budget 15s] [--base <ref>] [--head <ref>] [--staged]
  *
  * Read-only: the CLI never writes to the state directory. Exit codes:
  * 0 = plan computed (including fail-open fallbacks), 2 = usage error.
@@ -14,7 +14,8 @@ import { realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createResolver, findTsconfigPaths, type ProjectContext } from './adapter/resolver.js';
-import { effectiveBudgetMs } from './adapter/session.js';
+import { DEFAULT_STARTUP_MS, effectiveBudgetMs, resolveWorkers } from './adapter/session.js';
+import { computeCoChangeCached } from './core/cochange.js';
 import {
   getChangedFilesWithPatch,
   isTestFile,
@@ -35,7 +36,7 @@ import type {
 import { parseBudgetMs } from './core/types.js';
 
 const DEFAULT_BUDGET = '15s';
-const DEFAULT_STATE_DIR = '.vitest-budget';
+const DEFAULT_STATE_DIR = '.fast-test-prune';
 
 export interface CliOptions {
   explain: boolean;
@@ -53,7 +54,7 @@ export interface CliOptions {
 
 export class CliUsageError extends Error {}
 
-const USAGE = `Usage: vitest-budget --explain [options]
+const USAGE = `Usage: fast-test-prune --explain [options]
 
 Runs the budget test-selection planner against the current working directory
 and prints the explain trace. Read-only: writes nothing.
@@ -65,11 +66,13 @@ Options:
   --head <ref>       Diff head ref (env VITEST_BUDGET_HEAD; default 'HEAD')
   --staged           Diff the staged index instead
   --disable-channel <name>   Disable a recall channel: changedTest, nameMapping,
-                             dependency, configRules (repeatable)
+                             dependency, configRules, runtimeOnly, pathLiteral,
+                             coChange (repeatable)
   --weight <name=value>      Override a score weight: changedTest, nameMappingSameDir,
                              nameMappingSamePkg, nameMappingCrossPkg, dependencyBase,
-                             dependencyHopDecay, configRule (repeatable)
-  --fusion <mode>    Score fusion: sublinear (default), sum, max
+                             dependencyHopDecay, configRule, runtimeOnly, pathLiteral,
+                             coChange (repeatable)
+  --fusion <mode>    Score fusion: noisy-or (default), sublinear, sum, max
   --fusion-factor <n>        Second-channel factor for sublinear fusion (default 0.25)
   --ranking <strategy>       Budget-claim order: density (default), score, duration
   --min-tests <n>    Keep at least the top-N ranked tests even over budget
@@ -80,7 +83,15 @@ Options:
   -h, --help         Show this help
 `;
 
-const CHANNEL_NAMES = ['changedTest', 'nameMapping', 'dependency', 'configRules'] as const;
+const CHANNEL_NAMES = [
+  'changedTest',
+  'nameMapping',
+  'dependency',
+  'configRules',
+  'runtimeOnly',
+  'pathLiteral',
+  'coChange',
+] as const;
 const WEIGHT_NAMES = [
   'changedTest',
   'nameMappingSameDir',
@@ -89,8 +100,11 @@ const WEIGHT_NAMES = [
   'dependencyBase',
   'dependencyHopDecay',
   'configRule',
+  'runtimeOnly',
+  'pathLiteral',
+  'coChange',
 ] as const;
-const FUSION_MODES = ['sublinear', 'sum', 'max'] as const;
+const FUSION_MODES = ['noisy-or', 'sublinear', 'sum', 'max'] as const;
 const RANKING_STRATEGIES = ['density', 'score', 'duration'] as const;
 
 function parseNumber(flag: string, raw: string): number {
@@ -315,6 +329,9 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     cachedExportsOf(graphCache),
     diff.patchByFile,
   );
+  // Co-change edges: the CLI is read-only, so a HEAD-keyed cache hit is used
+  // when present but a fresh computation is never persisted (save = false).
+  const coChange = computeCoChangeCached(repoRoot, join(stateDirAbs, 'cochange.json'), {}, false);
 
   const selection = selectImpactedTests({
     changedFiles: diff.changed,
@@ -322,6 +339,7 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     graph,
     touchedSymbols,
     extraGraphCandidates: diff.deleted.filter((f) => !isTestFile(f)),
+    coChange: coChange?.edges,
     channels: options.channels,
     weights: options.weights,
     fusion: options.fusion,
@@ -334,12 +352,17 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
         selection,
         (file) => durationForMs(durationStore, file, fileBytes(repoRoot, file)),
         effectiveBudgetMs(budgetMs, {}),
-        { ranking: options.ranking, pruning: options.pruning },
+        {
+          ranking: options.ranking,
+          pruning: options.pruning,
+          wallCapMs: Math.max(budgetMs - DEFAULT_STARTUP_MS, 1_000),
+          parallelism: { startupMs: DEFAULT_STARTUP_MS, workers: resolveWorkers({}) },
+        },
       );
 
   if (!options.explain) {
     log(
-      `[vitest-budget] selected=${plan?.run.length ?? selection.tests.length} ` +
+      `[fast-test-prune] selected=${plan?.run.length ?? selection.tests.length} ` +
         `pruned=${plan?.pruned.length ?? 0} changed=${selection.changedFiles.length} ` +
         `(pass --explain for the full trace)`,
     );
@@ -365,7 +388,7 @@ if (invokedAsScript) {
   try {
     process.exitCode = runCli(process.argv.slice(2), process.cwd(), (line) => console.log(line));
   } catch (error) {
-    console.error(`vitest-budget: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`fast-test-prune: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
   }
 }

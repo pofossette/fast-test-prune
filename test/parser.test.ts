@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   extractExportedSymbols,
+  extractTouchedBySpans,
   extractTouchedExportedSymbols,
   parseModule,
+  topLevelStatementSpans,
 } from '../src/core/parser.js';
 
 describe('parseModule: static imports', () => {
@@ -145,5 +147,85 @@ describe('extractTouchedExportedSymbols', () => {
 
   it('returns null for an empty export set (pure barrel)', () => {
     expect(extractTouchedExportedSymbols('anything', new Set())).toBeNull();
+  });
+});
+
+describe('parseModule: path string literals', () => {
+  it('collects path-like literals, excluding import specifiers', () => {
+    const parsed = parseModule(`
+import { x } from './mod';
+const rel = '../src/util';
+const pkg = 'packages/foo/src/bar';
+const plain = 'hello world';
+const url = 'https://example.com/x';
+call(resolvePath('./scripts/migrate.ts'));
+    `);
+    expect(parsed.pathLiterals).toEqual([
+      '../src/util',
+      'packages/foo/src/bar',
+      './scripts/migrate.ts',
+    ]);
+  });
+
+  it('skips non-path literals and dynamic import specifiers stay imports', () => {
+    const parsed = parseModule(`
+const plain = 'just a string';
+const m = await import('./lazy');
+    `);
+    expect(parsed.pathLiterals).toEqual([]);
+    expect(parsed.imports[0]?.specifier).toBe('./lazy');
+  });
+});
+
+describe('AST-span diff attribution (topLevelStatementSpans + extractTouchedBySpans)', () => {
+  const content = [
+    'import { dep } from "./dep";', // line 1
+    '', // line 2
+    'export const foo = dep();', // line 3
+    '', // line 4
+    'const helper = 1;', // line 5
+    '', // line 6
+    'export function bar() {', // line 7
+    '  return helper;', // line 8
+    '}', // line 9
+    '',
+  ].join('\n');
+  const spans = topLevelStatementSpans(content);
+
+  it('collects spans with their declared exports', () => {
+    expect(spans).toHaveLength(4);
+    expect(spans[0]!.exports).toEqual([]);
+    expect(spans[1]!.exports).toEqual(['foo']);
+    expect(spans[2]!.exports).toEqual([]);
+    expect(spans[3]!.exports).toEqual(['bar']);
+  });
+
+  it('attributes hunks to exactly the touched exported statements', () => {
+    // Hunk covers line 3 only (export const foo).
+    const diff = '@@ -3,1 +3,1 @@\n-export const foo = dep();\n+export const foo = dep(2);';
+    expect(extractTouchedBySpans(diff, content, spans)).toEqual(new Set(['foo']));
+  });
+
+  it('fails open (null) when a hunk touches a private top-level statement', () => {
+    // Hunk covers line 5 (const helper) — a private statement can alter any
+    // exported caller.
+    const diff = '@@ -5,1 +5,1 @@\n-const helper = 1;\n+const helper = 2;';
+    expect(extractTouchedBySpans(diff, content, spans)).toBeNull();
+  });
+
+  it('returns null when a hunk touches the import statement (private top-level)', () => {
+    // Import-line changes intersect the (private) import statement span and
+    // conservatively fail open — a changed dependency can alter every export.
+    const diff = '@@ -1,1 +1,1 @@\n-import { dep } from "./dep";\n+import { dep2 } from "./dep2";';
+    expect(extractTouchedBySpans(diff, content, spans)).toBeNull();
+  });
+
+  it('a multi-line hunk attributes every intersected exported statement', () => {
+    // Hunk covers lines 3-9 → foo + helper(private) → fails open.
+    const diff = '@@ -3,7 +3,7 @@\n x';
+    expect(extractTouchedBySpans(diff, content, spans)).toBeNull();
+    // Hunk covers lines 3-4 only (foo + the blank line) → exactly {foo}.
+    const narrow = '@@ -3,2 +3,2 @@\n x';
+    expect(extractTouchedBySpans(narrow, content, spans)).toEqual(new Set(['foo']));
   });
 });

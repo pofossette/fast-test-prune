@@ -174,3 +174,139 @@ pub fn get_changed_files(
         None => status_diff(&repo, staged),
     }
 }
+
+// ── Capped git co-change ──────────────────────────────────────────────
+
+use std::collections::HashMap;
+use serde::Deserialize;
+use crate::types::CoChangeTarget;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CoChangeOptions {
+    /// Only commits newer than this many days are considered. Default 180.
+    pub window_days: Option<f64>,
+    /// Maximum number of commits walked. Default 2000.
+    pub max_commits: Option<usize>,
+    /// Commits touching more files than this are skipped (mega-commits).
+    /// Default 25.
+    pub mega_commit_limit: Option<usize>,
+    /// Time-decay factor per day. Default 0.05.
+    pub lambda: Option<f64>,
+    /// Max targets kept per source file. Default 4.
+    pub top_k: Option<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoChangeOutput {
+    pub head_sha: String,
+    pub edges: HashMap<String, Vec<CoChangeTarget>>,
+}
+
+/**
+ * Capped git co-change edges: skip mega-commits (> limit changed files),
+ * compute the asymmetric smoothed time-decayed confidence
+ * `Σ exp(-λ·Δd)/|commit_files| ÷ (Σ_s exp(-λ·Δd) + 1.5)`, and keep at most
+ * `top_k` targets per source file. Merge commits are skipped (like
+ * `git log --no-merges --name-only`). Returns None when git is unavailable.
+ */
+pub fn compute_co_change(repo_root: &str, options: &CoChangeOptions) -> Option<CoChangeOutput> {
+    let repo = gix::open(repo_root).ok()?;
+    let head = repo.head_id().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let window_days = options.window_days.unwrap_or(180.0);
+    let cutoff = now - (window_days * 86_400.0) as i64;
+    let max_commits = options.max_commits.unwrap_or(2_000);
+    let mega_commit_limit = options.mega_commit_limit.unwrap_or(25);
+    let lambda = options.lambda.unwrap_or(0.05);
+    let top_k = options.top_k.unwrap_or(4);
+
+    let mut numerator: HashMap<String, HashMap<String, f64>> = HashMap::new();
+    let mut denominator: HashMap<String, f64> = HashMap::new();
+
+    for info in repo.rev_walk([head]).all().ok()?.take(max_commits) {
+        let Ok(info) = info else { continue };
+        let Ok(commit) = repo.find_commit(info.id) else { continue };
+        // Skip merge commits (parity with `git log --no-merges`).
+        let mut parents = commit.parent_ids();
+        let first_parent = parents.next();
+        if parents.next().is_some() {
+            continue;
+        }
+        let Ok(time) = commit.time() else { continue };
+        if time.seconds < cutoff {
+            continue;
+        }
+        let delta_days = (now - time.seconds) as f64 / 86_400.0;
+        let weight = (-lambda * delta_days).exp();
+
+        let Ok(tree) = commit.tree() else { continue };
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        let parent_tree = match first_parent {
+            Some(parent) => repo.find_commit(parent).and_then(|c| c.tree()).ok(),
+            None => Some(repo.empty_tree()),
+        };
+        let Some(parent_tree) = parent_tree else { continue };
+        let recorded = parent_tree.changes().and_then(|mut changes| {
+            changes.for_each_to_obtain_tree(&tree, |change| {
+                let mut sets = DiffSets::default();
+                sets.record_tree_change(&change);
+                touched.extend(sets.changed);
+                touched.extend(sets.deleted);
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+        });
+        if recorded.is_err() {
+            continue;
+        }
+        if touched.is_empty() || touched.len() > mega_commit_limit {
+            continue;
+        }
+        let per_file = weight / touched.len() as f64;
+        let files: Vec<String> = touched.into_iter().collect();
+        for source in &files {
+            *denominator.entry(source.clone()).or_insert(0.0) += weight;
+            for target in &files {
+                if target == source {
+                    continue;
+                }
+                *numerator
+                    .entry(source.clone())
+                    .or_default()
+                    .entry(target.clone())
+                    .or_insert(0.0) += per_file;
+            }
+        }
+    }
+
+    let mut edges: HashMap<String, Vec<CoChangeTarget>> = HashMap::new();
+    for (source, targets) in numerator {
+        let denominator = denominator.get(&source).copied().unwrap_or(0.0);
+        let mut ranked: Vec<CoChangeTarget> = targets
+            .into_iter()
+            .map(|(target, sum)| CoChangeTarget {
+                target,
+                confidence: sum / (denominator + 1.5),
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        ranked.truncate(top_k);
+        if !ranked.is_empty() {
+            edges.insert(source, ranked);
+        }
+    }
+
+    Some(CoChangeOutput {
+        head_sha: head.to_string(),
+        edges,
+    })
+}

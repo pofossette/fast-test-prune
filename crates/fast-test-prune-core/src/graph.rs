@@ -24,6 +24,8 @@ pub struct DependentHit {
     pub symbol_filtered: bool,
     /// The changed file this dependent was reached from.
     pub origin: String,
+    /// True when the path traversed a `path-literal` weak edge (terminal).
+    pub via_literal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -43,11 +45,16 @@ pub const DEFAULT_FAN_OUT_THRESHOLD: usize = 25;
 pub const DEFAULT_FAN_OUT_NEIGHBOR_CAP: usize = 50;
 
 pub fn is_test_file(path: &str) -> bool {
-    const TEST_SUFFIXES: [&str; 10] = [
-        ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".test.mjs", ".spec.ts", ".spec.tsx",
-        ".spec.js", ".spec.jsx", ".spec.mjs",
-    ];
-    TEST_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
+    const TEST_INFIXES: [&str; 2] = [".test.", ".spec."];
+    const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+    for infix in TEST_INFIXES {
+        for ext in EXTS {
+            if path.ends_with(&format!("{infix}{ext}")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Default project bucket: the first two *directory* segments (e.g. `packages/foo`).
@@ -145,8 +152,9 @@ fn propagate_symbols(symbols: &ActiveSymbols, edge: &ReverseEdge) -> ActiveSymbo
             }
             ActiveSymbols::Set(Rc::new(mapped))
         }
-        // import/dynamic/mock/runtime: the module is consumed internally, so any
-        // of the consumer's exports may change behavior — cannot stay symbol-precise.
+        // import/dynamic/mock/path-literal: the module is consumed internally,
+        // so any of the consumer's exports may change behavior — cannot stay
+        // symbol-precise. (runtime edges are never traversed; see below.)
         _ => ActiveSymbols::Star,
     }
 }
@@ -161,13 +169,104 @@ fn edge_hit(symbols: &ActiveSymbols, edge: &ReverseEdge) -> bool {
     }
 }
 
+/// Per-node lattice state: the shortest hop count and the union of symbols
+/// already expanded from this node.
+#[derive(Clone, Debug)]
+struct VisitState {
+    min_hops: u32,
+    symbols: ExpandedSymbols,
+}
+
+#[derive(Clone, Debug)]
+enum ExpandedSymbols {
+    Star,
+    Set(HashSet<String>),
+}
+
+/**
+ * Would an arrival carrying `symbols` at `hops` add anything to the visited
+ * state? Returns (shorter, delta): `shorter` when hops improve the recorded
+ * minimum, `delta` = the symbols not yet expanded (None when fully covered).
+ * An arrival is redundant iff !shorter && delta is None.
+ */
+fn arrival_delta(
+    visited: &HashMap<String, VisitState>,
+    file: &str,
+    hops: u32,
+    symbols: &ActiveSymbols,
+) -> (bool, Option<ActiveSymbols>) {
+    let Some(state) = visited.get(file) else {
+        return (true, Some(symbols.clone()));
+    };
+    let shorter = hops < state.min_hops;
+    let delta = match symbols {
+        ActiveSymbols::Star => match state.symbols {
+            ExpandedSymbols::Star => None,
+            ExpandedSymbols::Set(_) => Some(ActiveSymbols::Star),
+        },
+        ActiveSymbols::Set(set) => match &state.symbols {
+            ExpandedSymbols::Star => None,
+            ExpandedSymbols::Set(expanded) => {
+                let diff: HashSet<String> = set
+                    .iter()
+                    .filter(|name| !expanded.contains(*name))
+                    .cloned()
+                    .collect();
+                if diff.is_empty() {
+                    None
+                } else {
+                    Some(ActiveSymbols::Set(Rc::new(diff)))
+                }
+            }
+        },
+    };
+    (shorter, delta)
+}
+
+/// Merge an arrival into the visited lattice state.
+fn record_visit(visited: &mut HashMap<String, VisitState>, file: &str, hops: u32, symbols: &ActiveSymbols) {
+    match visited.get_mut(file) {
+        Some(state) => {
+            state.min_hops = state.min_hops.min(hops);
+            match (&mut state.symbols, symbols) {
+                (ExpandedSymbols::Star, _) => {}
+                (state @ ExpandedSymbols::Set(_), ActiveSymbols::Star) => {
+                    *state = ExpandedSymbols::Star;
+                }
+                (ExpandedSymbols::Set(expanded), ActiveSymbols::Set(set)) => {
+                    expanded.extend(set.iter().cloned());
+                }
+            }
+        }
+        None => {
+            visited.insert(
+                file.to_string(),
+                VisitState {
+                    min_hops: hops,
+                    symbols: match symbols {
+                        ActiveSymbols::Star => ExpandedSymbols::Star,
+                        ActiveSymbols::Set(set) => ExpandedSymbols::Set(set.as_ref().clone()),
+                    },
+                },
+            );
+        }
+    }
+}
+
 /**
  * BFS over reverse import edges from the changed files, carrying the
  * affected export-symbol set along the path: a touched `{Foo}` in a leaf
  * module stays `{Foo}` through `export * from` barrels, so high-fan-out
  * barrels filter their hundreds of importers by who actually imports `Foo`
- * instead of truncating alphabetically. When symbols are unknown ('*'),
- * fan-out is bounded by cap_neighbors; hop count bounds the total depth.
+ * instead of truncating alphabetically.
+ *
+ * The visited state is a per-node lattice `(minHops, expandedSymbols)`:
+ * arrivals are expanded only when they carry strictly shorter hops or unseen
+ * symbols (e.g. `{Foo}` then `{Bar}` from two changed leaves hitting the same
+ * barrel), and only the delta symbols propagate downstream. `runtime` edges
+ * are never traversed (they live in the isolated runtime-only recall
+ * channel); `path-literal` edges are traversable once (at most one literal
+ * hop per path) and mark their arrival terminal.
  */
 pub fn collect_dependents(
     graph: &GraphInput,
@@ -182,6 +281,7 @@ pub fn collect_dependents(
         symbols: ActiveSymbols,
         filtered: bool,
         origin: String,
+        via_literal: bool,
     }
 
     let mut hits: IndexMap<String, DependentHit> = IndexMap::new();
@@ -205,16 +305,11 @@ pub fn collect_dependents(
             symbols,
             filtered: false,
             origin: (*file).clone(),
+            via_literal: false,
         });
     }
-    let mut min_hops: HashMap<String, u32> = changed_files
-        .iter()
-        .map(|f| (f.clone(), 0u32))
-        .collect();
-    // File → hops at which it was expanded with '*' symbols. A later narrow-set
-    // visit adds nothing once the unfiltered one ran at no-more hops, and an
-    // unfiltered visit must still run even if a narrow one happened first.
-    let mut expanded_star_at: HashMap<String, u32> = HashMap::new();
+    let changed_set: HashSet<&str> = unique_changed.iter().map(|f| f.as_str()).collect();
+    let mut visited: HashMap<String, VisitState> = HashMap::new();
 
     while let Some(QueueEntry {
         file,
@@ -222,45 +317,40 @@ pub fn collect_dependents(
         symbols,
         filtered,
         origin,
+        via_literal,
     }) = queue.pop_front()
     {
-        match &symbols {
-            ActiveSymbols::Star => {
-                if let Some(star_at) = expanded_star_at.get(&file) {
-                    if *star_at <= hops {
-                        continue;
-                    }
-                }
-            }
-            ActiveSymbols::Set(_) => {
-                // Stale narrow entry: a shorter path, or an unfiltered expansion, won.
-                if min_hops.get(&file).copied().unwrap_or(0) < hops {
-                    continue;
-                }
-                if let Some(star_at) = expanded_star_at.get(&file) {
-                    if *star_at <= hops {
-                        continue;
-                    }
-                }
-            }
+        let (shorter, delta) = arrival_delta(&visited, &file, hops, &symbols);
+        if !shorter && delta.is_none() {
+            continue;
         }
+        record_visit(&mut visited, &file, hops, &symbols);
         if hops >= options.max_hops {
             continue;
         }
-        if matches!(symbols, ActiveSymbols::Star) {
-            expanded_star_at.insert(file.clone(), hops);
-        }
+        // A shorter arrival re-expands its full symbol set (children may need
+        // the hop improvement); otherwise only the unseen delta propagates.
+        let propagate = if shorter { symbols.clone() } else { delta.unwrap_or_else(|| symbols.clone()) };
 
         let empty: Vec<ReverseEdge> = Vec::new();
         let raw_neighbors: &[ReverseEdge] = graph.reverse.get(&file).unwrap_or(&empty);
+        // `runtime` edges belong to the isolated runtime-only channel; they
+        // must never participate in dependency traversal (their '*' names
+        // would destroy barrel denoising). `path-literal` edges may only be
+        // traversed once per path (no literal→literal chaining).
+        let candidates: Vec<&ReverseEdge> = raw_neighbors
+            .iter()
+            .filter(|edge| edge.kind != EdgeKind::Runtime)
+            .filter(|edge| !via_literal || edge.kind != EdgeKind::PathLiteral)
+            .collect();
         let mut filtered_here = false;
-        let hit_neighbors: Vec<&ReverseEdge> = match &symbols {
-            ActiveSymbols::Star => raw_neighbors.iter().collect(),
+        let hit_neighbors: Vec<&ReverseEdge> = match &propagate {
+            ActiveSymbols::Star => candidates,
             ActiveSymbols::Set(_) => {
                 filtered_here = true;
-                raw_neighbors
-                    .iter()
-                    .filter(|edge| edge_hit(&symbols, edge))
+                candidates
+                    .into_iter()
+                    .filter(|edge| edge_hit(&propagate, edge))
                     .collect()
             }
         };
@@ -280,28 +370,38 @@ pub fn collect_dependents(
 
         for edge in &neighbors {
             let next_hops = hops + 1;
-            if let Some(known) = min_hops.get(&edge.importer) {
-                if *known <= next_hops {
-                    continue;
-                }
+            let next_symbols = propagate_symbols(&propagate, edge);
+            let next_via_literal = via_literal || edge.kind == EdgeKind::PathLiteral;
+            let (child_shorter, child_delta) =
+                arrival_delta(&visited, &edge.importer, next_hops, &next_symbols);
+            if !child_shorter && child_delta.is_none() {
+                continue;
             }
-            min_hops.insert(edge.importer.clone(), next_hops);
             let child_filtered = filtered || filtered_here;
-            hits.insert(
-                edge.importer.clone(),
-                DependentHit {
-                    file: edge.importer.clone(),
-                    hops: next_hops,
-                    symbol_filtered: child_filtered,
-                    origin: origin.clone(),
-                },
-            );
+            let keep_hit = match hits.get(&edge.importer) {
+                Some(existing) => next_hops < existing.hops,
+                None => true,
+            };
+            // Changed files are traversal roots, not dependents.
+            if keep_hit && !changed_set.contains(edge.importer.as_str()) {
+                hits.insert(
+                    edge.importer.clone(),
+                    DependentHit {
+                        file: edge.importer.clone(),
+                        hops: next_hops,
+                        symbol_filtered: child_filtered,
+                        origin: origin.clone(),
+                        via_literal: next_via_literal,
+                    },
+                );
+            }
             queue.push_back(QueueEntry {
                 file: edge.importer.clone(),
                 hops: next_hops,
-                symbols: propagate_symbols(&symbols, edge),
+                symbols: next_symbols,
                 filtered: child_filtered,
                 origin: origin.clone(),
+                via_literal: next_via_literal,
             });
         }
     }
@@ -376,6 +476,161 @@ mod tests {
         assert!(hits.contains_key("test/foo.test.ts"));
         assert!(!hits.contains_key("test/bar.test.ts"));
         assert_eq!(hits.get("src/barrel.ts").map(|h| h.hops), Some(1));
+    }
+
+    #[test]
+    fn narrow_then_star_arrivals_both_expand_the_same_barrel() {
+        // Two changed leaves re-exported through the same barrel: the narrow
+        // `{Foo}` arrival must not keep the later `*` arrival from expanding.
+        let graph = graph(vec![
+            (
+                "src/leaf-a.ts",
+                vec![edge(
+                    "src/barrel.ts",
+                    Names::Star,
+                    EdgeKind::ReexportAll,
+                )],
+            ),
+            (
+                "src/leaf-b.ts",
+                vec![edge(
+                    "src/barrel.ts",
+                    Names::Star,
+                    EdgeKind::ReexportAll,
+                )],
+            ),
+            (
+                "src/barrel.ts",
+                vec![
+                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
+                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                ],
+            ),
+        ]);
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf-a.ts".to_string(), "src/leaf-b.ts".to_string()],
+            &options(&[
+                ("src/leaf-a.ts", Some(&["Foo"])),
+                // leaf-b has no attribution → '*' symbols.
+                ("src/leaf-b.ts", None),
+            ]),
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(hits.contains_key("test/foo.test.ts"));
+        assert!(hits.contains_key("test/bar.test.ts"));
+    }
+
+    #[test]
+    fn narrow_pairs_from_two_leaves_both_expand_the_same_barrel() {
+        // `{Foo}` and `{Bar}` arrivals merge in the lattice: each unseen
+        // symbol set expands, so both symbol-filtered tests are recalled.
+        let graph = graph(vec![
+            (
+                "src/leaf-a.ts",
+                vec![edge(
+                    "src/barrel.ts",
+                    Names::Star,
+                    EdgeKind::ReexportAll,
+                )],
+            ),
+            (
+                "src/leaf-b.ts",
+                vec![edge(
+                    "src/barrel.ts",
+                    Names::Star,
+                    EdgeKind::ReexportAll,
+                )],
+            ),
+            (
+                "src/barrel.ts",
+                vec![
+                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
+                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                ],
+            ),
+        ]);
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf-a.ts".to_string(), "src/leaf-b.ts".to_string()],
+            &options(&[
+                ("src/leaf-a.ts", Some(&["Foo"])),
+                ("src/leaf-b.ts", Some(&["Bar"])),
+            ]),
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(hits.contains_key("test/foo.test.ts"));
+        assert!(hits.contains_key("test/bar.test.ts"));
+    }
+
+    #[test]
+    fn runtime_edges_are_never_traversed() {
+        let graph = graph(vec![
+            (
+                "src/leaf.ts",
+                vec![
+                    edge(
+                        "src/barrel.ts",
+                        Names::Star,
+                        EdgeKind::ReexportAll,
+                    ),
+                    // A runtime-observed edge written back by the reporter:
+                    // it must not make unrelated tests dependents.
+                    edge("test/unrelated.test.ts", Names::Star, EdgeKind::Runtime),
+                ],
+            ),
+            (
+                "src/barrel.ts",
+                vec![
+                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
+                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                ],
+            ),
+        ]);
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf.ts".to_string()],
+            &options(&[("src/leaf.ts", Some(&["Foo"]))]),
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(hits.contains_key("test/foo.test.ts"));
+        assert!(!hits.contains_key("test/bar.test.ts"));
+        assert!(!hits.contains_key("test/unrelated.test.ts"));
+    }
+
+    #[test]
+    fn path_literal_edges_are_single_hop_and_terminal() {
+        // Changed util → (literal edge) test directly: 1 hop, terminal.
+        // Also changed leaf → (static) util → (literal edge) test: 1 literal
+        // hop plus at most 1 static import hop, never literal→literal.
+        let graph = graph(vec![
+            (
+                "src/leaf.ts",
+                vec![edge("src/util.ts", Names::List(vec!["leaf".into()]), EdgeKind::Import)],
+            ),
+            (
+                "src/util.ts",
+                vec![edge("test/fixture.test.ts", Names::Star, EdgeKind::PathLiteral)],
+            ),
+            (
+                "test/fixture.test.ts",
+                vec![edge("test/chained.test.ts", Names::Star, EdgeKind::PathLiteral)],
+            ),
+        ]);
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf.ts".to_string()],
+            &options(&[("src/leaf.ts", Some(&["leaf"]))]),
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(hits.contains_key("test/fixture.test.ts"));
+        assert!(hits.get("test/fixture.test.ts").map(|h| h.via_literal) == Some(true));
+        // No literal→literal chaining past the terminal literal arrival.
+        assert!(!hits.contains_key("test/chained.test.ts"));
     }
 
     #[test]

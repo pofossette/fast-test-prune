@@ -1,12 +1,13 @@
-//! Native core for `vitest-plugin-budget`, exposed to Node via NAPI-RS.
+//! Native core for `fast-test-prune`, exposed to Node via NAPI-RS.
 //!
 //! The TS core (`src/core/`) stays the reference implementation and runtime
 //! fallback; these exports accelerate the hot paths:
 //!   - `planSelection` / `planWithinBudget`: multi-channel recall, fusion,
 //!     risk-density ranking and budget pruning
 //!   - `getChangedFiles`: zero-subprocess git diffs via gitoxide
+//!   - `computeCoChange`: capped, time-decayed git co-change recall edges
 //!   - `updateGraphCache` / `parseModule`: parallel oxc AST parsing with a
-//!     compact bincode cache (`.vitest-budget/graph.bin`)
+//!     compact bincode cache (`.fast-test-prune/graph.bin`)
 //!
 //! All functions exchange plain JSON values (napi `serde-json` feature):
 //! inputs mirror the TS core shapes with camelCase fields.
@@ -57,6 +58,21 @@ pub fn get_changed_files(env: Env, input: JsUnknown) -> napi::Result<JsUnknown> 
         options.head.as_deref(),
     );
     env.to_js_value(&result)
+}
+
+/// Capped, time-decayed git co-change edges keyed by HEAD sha.
+/// Returns null when git history is unavailable.
+#[napi]
+pub fn compute_co_change(env: Env, input: JsUnknown) -> napi::Result<JsUnknown> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        repo_root: String,
+        #[serde(default)]
+        options: diff::CoChangeOptions,
+    }
+    let args: Args = env.from_js_value(input)?;
+    env.to_js_value(&diff::compute_co_change(&args.repo_root, &args.options))
 }
 
 /// Parse one module with oxc (used by the JS parity tests).

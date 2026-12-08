@@ -212,7 +212,7 @@ describe('getChangedFiles / touchedSymbolsOf (real git repo)', () => {
   const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
 
   beforeAll(() => {
-    repo = mkdtempSync(join(tmpdir(), 'vitest-budget-diff-'));
+    repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-diff-'));
     git(['init', '--quiet', '-b', 'main']);
     git(['config', 'user.email', 'test@example.com']);
     git(['config', 'user.name', 'Test']);
@@ -326,7 +326,7 @@ describe('getChangedFiles / touchedSymbolsOf (real git repo)', () => {
   });
 
   it('returns null for a non-git directory', () => {
-    const notGit = mkdtempSync(join(tmpdir(), 'vitest-budget-nogit-'));
+    const notGit = mkdtempSync(join(tmpdir(), 'fast-test-prune-nogit-'));
     try {
       expect(getChangedFiles(notGit, {})).toBeNull();
     } finally {

@@ -1,11 +1,11 @@
 {
-  "name": "vitest-plugin-budget-darwin-x64",
+  "name": "fast-test-prune-darwin-x64",
   "version": "0.1.0",
-  "description": "Prebuilt native core (darwin-x64) for vitest-plugin-budget.",
+  "description": "Prebuilt native core (darwin-x64) for fast-test-prune.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+    "url": "git+https://github.com/pofossette/fast-test-prune.git"
   },
   "os": [
     "darwin"
@@ -13,9 +13,9 @@
   "cpu": [
     "x64"
   ],
-  "main": "vitest-plugin-budget.darwin-x64.node",
+  "main": "fast-test-prune.darwin-x64.node",
   "files": [
-    "vitest-plugin-budget.darwin-x64.node"
+    "fast-test-prune.darwin-x64.node"
   ],
   "publishConfig": {
     "access": "public"

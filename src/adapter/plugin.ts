@@ -1,5 +1,5 @@
 /**
- * `vitestBudget(options)`: the Vite/Vitest plugin entry point.
+ * `fastTestPrune(options)`: the Vite/Vitest plugin entry point.
  *
  * The plugin wires the BudgetSequencer into `test.sequence.sequencer` and
  * appends a BudgetReporter to `test.reporters`. Both share one BudgetSession
@@ -32,15 +32,15 @@ interface ViteConfigLike {
 }
 
 export interface VitestBudgetPlugin {
-  name: 'vitest-plugin-budget';
+  name: 'fast-test-prune';
   config(config: ViteConfigLike): void;
 }
 
-export function vitestBudget(options: BudgetPluginOptions = {}): VitestBudgetPlugin {
+export function fastTestPrune(options: BudgetPluginOptions = {}): VitestBudgetPlugin {
   setActiveOptions(options);
   const reporter = new BudgetReporter();
   return {
-    name: 'vitest-plugin-budget',
+    name: 'fast-test-prune',
     config(config: ViteConfigLike) {
       // Mutate the incoming config: avoids vite merge semantics for the
       // reporters array (concat vs. replace differs across vite versions).
@@ -62,3 +62,6 @@ export function vitestBudget(options: BudgetPluginOptions = {}): VitestBudgetPlu
     },
   };
 }
+
+/** Backwards-compatible alias for the pre-rename plugin entry. */
+export const vitestBudget = fastTestPrune;

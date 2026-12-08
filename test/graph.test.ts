@@ -24,7 +24,7 @@ const write = (file: string, content: string): void => {
 };
 
 beforeAll(() => {
-  repo = mkdtempSync(join(tmpdir(), 'vitest-budget-graph-'));
+  repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-graph-'));
 });
 
 afterAll(() => {
@@ -76,6 +76,29 @@ describe('buildImportGraph', () => {
       'src/user.ts': 'import { x } from "./barrel/index.js";\nexport const u = x;',
     });
     expect(graph.reverse.get('src/barrel/index.ts')).toHaveLength(1);
+  });
+
+  it('collects path-literal weak edges from test files', () => {
+    const graph = graphOf({
+      'src/util.ts': 'export const u = 1;',
+      'test/it.test.ts':
+        'const p = "../src/util";\nimport { test } from "vitest";\ntest("t", () => {});',
+    });
+    const edges = graph.reverse.get('src/util.ts');
+    expect(edges?.some((e) => e.kind === 'path-literal' && e.importer === 'test/it.test.ts')).toBe(
+      true,
+    );
+  });
+
+  it('never duplicates a literal edge when a static import covers the target', () => {
+    const graph = graphOf({
+      'src/util.ts': 'export const u = 1;',
+      'test/it.test.ts':
+        'import { u } from "../src/util";\nconst p = "../src/util";\nimport { test } from "vitest";\ntest("t", () => {});',
+    });
+    const edges = graph.reverse.get('src/util.ts');
+    expect(edges?.filter((e) => e.importer === 'test/it.test.ts')).toHaveLength(1);
+    expect(edges?.[0]?.kind).toBe('import');
   });
 });
 
@@ -171,6 +194,108 @@ describe('collectDependents: barrel symbol propagation', () => {
     expect(pkgB).toBe(2);
     // Test files are never capped away.
     expect(hits.has('pkg-z/hot.test.ts')).toBe(true);
+  });
+
+  it('merges multi-source arrivals as a symbol lattice, not min-hops only', () => {
+    // Two changed files hit the same barrel: a narrow {Foo} arrival and a '*'
+    // arrival. The second arrival carries unseen symbols ('*' vs {Foo}) and
+    // must re-expand the barrel even though its hops are not shorter.
+    const graph = graphOf({
+      'src/leaf.ts': 'export const Foo = 1;',
+      'src/other.ts': 'export const Baz = 3;',
+      'src/barrel.ts': 'export * from "./leaf";\nexport * from "./other";',
+      'test/foo.test.ts': 'import { Foo } from "../src/barrel";\ntest("f", () => {});',
+      'test/baz.test.ts': 'import { Baz } from "../src/barrel";\ntest("b", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/leaf.ts', 'src/other.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map<string, Set<string> | null>([
+        ['src/leaf.ts', new Set(['Foo'])],
+        ['src/other.ts', null],
+      ]),
+    });
+    expect(hits.has('test/foo.test.ts')).toBe(true);
+    expect(hits.has('test/baz.test.ts')).toBe(true);
+  });
+
+  it('merges disjoint symbol sets ({Foo} + {Bar}) hitting the same barrel', () => {
+    // {Foo} then {Bar} arriving at the barrel: neither arrival is redundant,
+    // and only the delta symbols propagate downstream.
+    const graph = graphOf({
+      'src/leaf-a.ts': 'export const Foo = 1;',
+      'src/leaf-b.ts': 'export const Bar = 2;',
+      'src/barrel.ts': 'export * from "./leaf-a";\nexport * from "./leaf-b";',
+      'test/foo.test.ts': 'import { Foo } from "../src/barrel";\ntest("f", () => {});',
+      'test/bar.test.ts': 'import { Bar } from "../src/barrel";\ntest("b", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/leaf-a.ts', 'src/leaf-b.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map([
+        ['src/leaf-a.ts', new Set(['Foo'])],
+        ['src/leaf-b.ts', new Set(['Bar'])],
+      ]),
+    });
+    expect(hits.has('test/foo.test.ts')).toBe(true);
+    expect(hits.has('test/bar.test.ts')).toBe(true);
+  });
+
+  it('never traverses runtime edges (isolated runtime-only channel)', () => {
+    // Even with a '*' symbol set, runtime edges must not participate in the
+    // dependency traversal — they would destroy barrel symbol denoising.
+    const graph: ReturnType<typeof graphOf> = {
+      reverse: new Map([
+        [
+          'src/leaf.ts',
+          [
+            { importer: 'test/a.test.ts', names: ['Foo'], kind: 'import' },
+            { importer: 'test/b.test.ts', names: '*', kind: 'runtime' },
+          ],
+        ],
+      ]),
+      files: new Set(),
+    };
+    const hits = collectDependents(graph, ['src/leaf.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map(),
+    });
+    expect(hits.has('test/a.test.ts')).toBe(true);
+    expect(hits.has('test/b.test.ts')).toBe(false);
+  });
+
+  it('traverses path-literal edges once (terminal, no literal→literal chaining)', () => {
+    const graph: ReturnType<typeof graphOf> = {
+      reverse: new Map([
+        [
+          'src/helper.ts',
+          [
+            { importer: 'test/it.test.ts', names: '*', kind: 'path-literal' },
+            { importer: 'src/consumer.ts', names: ['h'], kind: 'import' },
+          ],
+        ],
+        ['test/it.test.ts', [{ importer: 'test/other.test.ts', names: '*', kind: 'path-literal' }]],
+        ['src/consumer.ts', [{ importer: 'test/consumer.test.ts', names: ['c'], kind: 'import' }]],
+      ]),
+      files: new Set(),
+    };
+    const hits = collectDependents(graph, ['src/helper.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map(),
+    });
+    // Literal hop lands and is marked terminal.
+    expect(hits.get('test/it.test.ts')?.viaLiteral).toBe(true);
+    // A literal arrival may still traverse a static import hop.
+    expect(hits.has('src/consumer.ts')).toBe(true);
+    expect(hits.has('test/consumer.test.ts')).toBe(true);
+    // ...but never another literal edge (literal→literal chaining).
+    expect(hits.has('test/other.test.ts')).toBe(false);
   });
 });
 
@@ -275,13 +400,54 @@ describe('incremental cache', () => {
     expect(loaded.files['rt/test.ts']?.edges.some((e) => e.runtime)).toBe(true);
   });
 
-  it('merging duplicate runtime edges is idempotent', () => {
+  it('runtime edges are overwritten per importer on each run', () => {
     const cache: GraphCache = emptyGraphCache();
-    const universe = new Set(['a.ts', 'b.ts']);
+    const universe = new Set(['a.ts', 'b.ts', 'c.ts']);
     cache.files['a.ts'] = { mtimeMs: 1, size: 1, edges: [] };
     const edge = { importer: 'a.ts', target: 'b.ts' };
     expect(mergeRuntimeEdges(cache, [edge], universe)).toBe(1);
-    expect(mergeRuntimeEdges(cache, [edge], universe)).toBe(0);
+    // Re-recorded wholesale per importer: the same edge counts as added
+    // again, and stale observations for that importer are dropped.
+    expect(mergeRuntimeEdges(cache, [edge], universe)).toBe(1);
+    expect(mergeRuntimeEdges(cache, [{ importer: 'a.ts', target: 'c.ts' }], universe)).toBe(1);
+    expect(cache.files['a.ts']?.edges.filter((e) => e.runtime).map((e) => e.target)).toEqual([
+      'c.ts',
+    ]);
+  });
+
+  it('mergeRuntimeEdges skips targets already covered by static edges', () => {
+    const cache: GraphCache = emptyGraphCache();
+    const universe = new Set(['a.ts', 'b.ts']);
+    cache.files['a.ts'] = {
+      mtimeMs: 1,
+      size: 1,
+      edges: [{ target: 'b.ts', names: ['b'], kind: 'import' }],
+    };
+    expect(mergeRuntimeEdges(cache, [{ importer: 'a.ts', target: 'b.ts' }], universe)).toBe(0);
+    expect(cache.files['a.ts']?.edges.some((e) => e.runtime)).toBe(false);
+  });
+
+  it('caches path-literal edges alongside static edges', () => {
+    write(
+      'lit/test/it.test.ts',
+      'const p = "../helper";\nimport { test } from "vitest";\ntest("t", () => {});',
+    );
+    write('lit/helper.ts', 'export const h = 1;');
+    const files = ['lit/test/it.test.ts', 'lit/helper.ts'];
+    const universe = new Set(files);
+    const cache: GraphCache = emptyGraphCache();
+    updateGraphCache({
+      repoRoot: repo,
+      cache,
+      parseableFiles: files,
+      resolve: createRelativeResolver(universe),
+      universe,
+    });
+    expect(
+      cache.files['lit/test/it.test.ts']?.edges.some(
+        (e) => e.kind === 'path-literal' && e.target === 'lit/helper.ts',
+      ),
+    ).toBe(true);
   });
 
   it('a corrupt cache file degrades to an empty cache', () => {

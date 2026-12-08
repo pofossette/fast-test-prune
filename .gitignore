@@ -1,7 +1,7 @@
 node_modules/
 dist/
 coverage/
-.vitest-budget/
+.fast-test-prune/
 .DS_Store
 *.tsbuildinfo
 

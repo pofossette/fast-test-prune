@@ -1,7 +1,7 @@
 {
-  "name": "vitest-plugin-budget",
+  "name": "fast-test-prune",
   "version": "0.1.0",
-  "description": "Vitest plugin: budget-based test selection and risk-density fail-fast ordering for AI-agent loops and local pre-push checks.",
+  "description": "Vitest plugin: multi-channel recall funnel prunes the tests that actually run, so the suite itself gets fast enough for pre-push hooks and AI-agent loops.",
   "type": "module",
   "license": "MIT",
   "packageManager": "pnpm@12.18.0",
@@ -10,7 +10,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+    "url": "git+https://github.com/pofossette/fast-test-prune.git"
   },
   "keywords": [
     "vitest",
@@ -31,6 +31,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
+    "fast-test-prune": "./dist/cli.js",
     "vitest-budget": "./dist/cli.js"
   },
   "files": [
@@ -39,7 +40,7 @@
     "LICENSE"
   ],
   "napi": {
-    "name": "vitest-plugin-budget",
+    "name": "fast-test-prune",
     "triples": {
       "defaults": false,
       "additional": [
@@ -52,11 +53,11 @@
     }
   },
   "optionalDependencies": {
-    "vitest-plugin-budget-darwin-arm64": "0.1.0",
-    "vitest-plugin-budget-darwin-x64": "0.1.0",
-    "vitest-plugin-budget-linux-arm64-gnu": "0.1.0",
-    "vitest-plugin-budget-linux-x64-gnu": "0.1.0",
-    "vitest-plugin-budget-win32-x64-msvc": "0.1.0"
+    "fast-test-prune-darwin-arm64": "0.1.0",
+    "fast-test-prune-darwin-x64": "0.1.0",
+    "fast-test-prune-linux-arm64-gnu": "0.1.0",
+    "fast-test-prune-linux-x64-gnu": "0.1.0",
+    "fast-test-prune-win32-x64-msvc": "0.1.0"
   },
   "publishConfig": {
     "access": "public"
@@ -71,7 +72,7 @@
     "check:pack": "pnpm build && publint && npm pack --dry-run",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:native": "napi build --release --platform --cargo-cwd crates/budget-core --js false",
+    "build:native": "napi build --release --platform --cargo-cwd crates/fast-test-prune-core --js false",
     "test:native": "pnpm build:native && vitest run test/native.test.ts",
     "prepare": "husky"
   },

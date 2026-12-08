@@ -14,10 +14,21 @@
  *   3. declarative rules   — a caller-supplied rule table mapping changes
  *      to targeted test sets or a global full-suite fallback (e.g. build-
  *      critical config changes).
+ *   4. runtime-only        — isolated low-weight channel for runtime-observed
+ *      edges (importDurations write-back). Runtime edges never join
+ *      dependency traversal; a changed runtime target recalls its observers
+ *      directly at a low weight, keeping barrel symbol denoising intact.
+ *   5. path-literal        — weak edges from path string literals in test
+ *      files (see graph.ts), recalled via the dependency traversal but
+ *      constrained to a single literal hop.
+ *   6. co-change           — capped git co-change recall (see cochange.ts):
+ *      test targets are recalled directly (confidence-scaled), source
+ *      targets join the dependency traversal as extra roots.
  *
- * Scoring fuses multi-channel evidence sub-linearly (top score + 0.25 × the
- * second channel's score) so a real dependency hit outranks a bare
- * cross-project name collision, without double-counting one channel.
+ * Scoring fuses multi-channel evidence with noisy-or (default:
+ * 100 × (1 - ∏(1 - min(0.99, s/100)))) so independent evidence channels
+ * combine probabilistically; `sublinear` (top + 0.25 × second), `sum` and
+ * `max` stay configurable.
  *
  * Ranking is `score / estimatedMs` (risk density): risk favours tests most
  * likely to catch the change, dividing by real historical duration stops the
@@ -31,9 +42,11 @@ import {
   collectDependents,
   DEFAULT_COLLECT_OPTIONS,
   defaultBucketOf,
+  PARSEABLE_RE,
 } from './graph.js';
 import type {
   BudgetPlan,
+  CoChangeTarget,
   ImportGraph,
   PruningConstraints,
   RankedTest,
@@ -46,7 +59,7 @@ import type {
   Selection,
 } from './types.js';
 
-const TEST_FILE_RE = /\.(?:test|spec)\.(?:tsx?|jsx?|mjs)$/;
+const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 export function isTestFile(path: string): boolean {
   return TEST_FILE_RE.test(path);
@@ -125,6 +138,12 @@ const SCORE = {
   /** Hop 1 lands at 80 — a direct import beats a bare name match. */
   dependencyBase: 100,
   dependencyHopPenalty: 20,
+  /** Isolated low-weight channel for runtime-observed edges. */
+  runtimeOnly: 40,
+  /** Weak path-literal edge recall. */
+  pathLiteral: 40,
+  /** Co-change base score, scaled by per-edge confidence. */
+  coChange: 60,
   projectTests: 25,
 } as const;
 
@@ -143,6 +162,12 @@ export interface SelectImpactedTestsInput {
    * resolution universe as virtual nodes: their surviving importers light up.
    */
   extraGraphCandidates?: readonly string[];
+  /**
+   * Capped git co-change edges: changed file → co-changing targets with
+   * confidence. Test targets are recalled directly; source targets join the
+   * dependency traversal as extra roots.
+   */
+  coChange?: Map<string, CoChangeTarget[]> | undefined;
   /** Known projects for path affinity; falls back to two-segment heuristic. */
   projects?: readonly ProjectInfo[];
   /** Caller rules take precedence over DEFAULT_RULES. */
@@ -152,7 +177,7 @@ export interface SelectImpactedTestsInput {
   channels?: RecallChannels | undefined;
   /** Per-channel score weight overrides. */
   weights?: RecallWeights | undefined;
-  /** Multi-channel score fusion (default: sublinear, factor 0.25). */
+  /** Multi-channel score fusion (default: noisy-or). */
   fusion?: ScoreFusion | undefined;
 }
 
@@ -161,7 +186,7 @@ function basename(path: string): string {
 }
 
 function stem(path: string): string {
-  return basename(path).replace(/\.(?:tsx?|jsx?|mjs)$/, '');
+  return basename(path).replace(/\.(?:[cm]?tsx?|[cm]?jsx?)$/, '');
 }
 
 /** Directory path inside its project, sans the conventional src/test root. */
@@ -209,12 +234,20 @@ function combineScores(
   fusion: ScoreFusion | undefined,
 ): number {
   const ranked = Object.values(channelScores).sort((a, b) => b - a);
-  const mode = fusion?.mode ?? 'sublinear';
+  const mode = fusion?.mode ?? 'noisy-or';
   if (mode === 'sum') return ranked.reduce((sum, score) => sum + score, 0);
   if (mode === 'max') return ranked[0] ?? 0;
-  return (
-    (ranked[0] ?? 0) + (fusion?.secondChannelFactor ?? SECOND_CHANNEL_BONUS) * (ranked[1] ?? 0)
-  );
+  if (mode === 'sublinear') {
+    return (
+      (ranked[0] ?? 0) + (fusion?.secondChannelFactor ?? SECOND_CHANNEL_BONUS) * (ranked[1] ?? 0)
+    );
+  }
+  // noisy-or (default): independent evidence channels combine
+  // probabilistically instead of capping the second channel at a fixed
+  // sublinear bonus — 100 × (1 - ∏(1 - min(0.99, s/100))).
+  let miss = 1;
+  for (const score of ranked) miss *= 1 - Math.min(0.99, score / 100);
+  return 100 * (1 - miss);
 }
 
 function ruleMatches(rule: AssociationRule, path: string): boolean {
@@ -233,6 +266,9 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     nameMapping: input.channels?.nameMapping ?? true,
     dependency: input.channels?.dependency ?? true,
     configRules: input.channels?.configRules ?? true,
+    runtimeOnly: input.channels?.runtimeOnly ?? true,
+    pathLiteral: input.channels?.pathLiteral ?? true,
+    coChange: input.channels?.coChange ?? true,
   };
   const weights = {
     changedTest: input.weights?.changedTest ?? SCORE.changedTest,
@@ -242,6 +278,9 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     dependencyBase: input.weights?.dependencyBase ?? SCORE.dependencyBase,
     dependencyHopPenalty: input.weights?.dependencyHopDecay ?? SCORE.dependencyHopPenalty,
     ruleRecall: input.weights?.configRule ?? SCORE.ruleRecall,
+    runtimeOnly: input.weights?.runtimeOnly ?? SCORE.runtimeOnly,
+    pathLiteral: input.weights?.pathLiteral ?? SCORE.pathLiteral,
+    coChange: input.weights?.coChange ?? SCORE.coChange,
   };
   const rules: readonly AssociationRule[] = channels.configRules
     ? [...(input.rules ?? []), ...DEFAULT_RULES]
@@ -262,6 +301,7 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
 
   // Channel 3 first: declarative rules decide global vs. targeted.
   const graphCandidates: string[] = [...(input.extraGraphCandidates ?? [])];
+  const candidateSet = new Set<string>(graphCandidates);
   for (const file of input.changedFiles) {
     if (isTestFile(file)) {
       if (channels.changedTest) {
@@ -301,7 +341,7 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     // Channel 1: path/name mapping, weighted by path affinity.
     if (channels.nameMapping) {
       const name = stem(file);
-      if (/\.tsx?$/.test(file) && !GENERIC_BASENAMES.has(name)) {
+      if (PARSEABLE_RE.test(file) && !GENERIC_BASENAMES.has(name)) {
         const changedPrefix = prefixOf(file);
         const changedDir = changedPrefix ? innerDir(file, changedPrefix) : '';
         for (const test of testsByStem.get(name) ?? []) {
@@ -318,7 +358,30 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
         }
       }
     }
-    if (channels.dependency && /\.(?:tsx?|jsx?|mjs|sql|json|ya?ml|proto|go)$/.test(file)) {
+    // Co-change channel: capped, time-decayed git co-change recall. Test
+    // targets are recalled directly (confidence-scaled); source targets join
+    // the dependency traversal as extra roots.
+    if (channels.coChange) {
+      const targets = input.coChange?.get(file);
+      if (targets !== undefined) {
+        let recalled = false;
+        for (const target of targets) {
+          if (testSet.has(target.target)) {
+            upsert(tests, target.target, weights.coChange * target.confidence, false, {
+              kind: 'co-change',
+              source: file,
+            });
+            recalled = true;
+          } else if (!candidateSet.has(target.target)) {
+            candidateSet.add(target.target);
+            graphCandidates.push(target.target);
+            recalled = true;
+          }
+        }
+        if (recalled) matchedChanged.add(file);
+      }
+    }
+    if (channels.dependency && /\.(?:[cm]?tsx?|[cm]?jsx?|sql|json|ya?ml|proto|go)$/.test(file)) {
       graphCandidates.push(file);
     }
   }
@@ -338,6 +401,16 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     const hits = collectDependents(input.graph, graphCandidates, collectOptions);
     for (const hit of hits.values()) {
       if (!testSet.has(hit.file)) continue;
+      // Weak literal edges are scored on their own channel so they never
+      // outrank real dependency hits.
+      if (hit.viaLiteral) {
+        if (!channels.pathLiteral) continue;
+        upsert(tests, hit.file, weights.pathLiteral, false, {
+          kind: 'path-literal',
+          source: hit.origin,
+        });
+        continue;
+      }
       upsert(
         tests,
         hit.file,
@@ -356,10 +429,28 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     }
   }
 
+  // Isolated runtime-only channel: runtime edges (importDurations write-back)
+  // are never traversed by the dependency channel — a changed target recalls
+  // its runtime observers directly at a low weight.
+  if (channels.runtimeOnly) {
+    for (const file of graphCandidates) {
+      const edges = input.graph.reverse.get(file);
+      if (!edges?.some((e) => e.kind === 'runtime')) continue;
+      for (const edge of edges) {
+        if (edge.kind !== 'runtime' || !testSet.has(edge.importer)) continue;
+        upsert(tests, edge.importer, weights.runtimeOnly, false, {
+          kind: 'runtime-only',
+          source: file,
+        });
+        matchedChanged.add(file);
+      }
+    }
+  }
+
   // Non-source files inside a known project that produced no recall at all
   // fall back to that project's tests (assets, fixtures, SQL, ...).
   for (const file of input.changedFiles) {
-    if (matchedChanged.has(file) || /\.(?:tsx?|jsx?|mjs)$/.test(file)) continue;
+    if (matchedChanged.has(file) || PARSEABLE_RE.test(file)) continue;
     const project = projects.find((p) => file.startsWith(p.prefix));
     if (!project) continue;
     for (const test of testSet) {
@@ -398,6 +489,17 @@ export interface PlanOptions {
    * the two-segment heuristic when unset.
    */
   projectOf?: ((file: string) => string | undefined) | undefined;
+  /**
+   * Single-file wall-clock cap: one file cannot be split across workers, so
+   * a non-mandatory test whose estimate alone exceeds this cap can never fit
+   * and is pruned up front.
+   */
+  wallCapMs?: number | undefined;
+  /**
+   * Parallelism info used for the wall-clock estimate on the returned plan:
+   * `estimatedWallMs = startupMs + max(maxFileMs, totalMs / workers)`.
+   */
+  parallelism?: { startupMs?: number; workers?: number } | undefined;
 }
 
 export function planWithinBudget(
@@ -408,6 +510,7 @@ export function planWithinBudget(
 ): BudgetPlan {
   const comparator = comparatorFor(options.ranking?.strategy ?? 'density');
   const pruning = options.pruning ?? {};
+  const wallCapMs = options.wallCapMs;
   const ranked: RankedTest[] = selection.tests.map((t) => {
     const estimatedMs = Math.max(estimateMs(t.file), 1);
     return { ...t, estimatedMs, density: t.score / estimatedMs };
@@ -420,14 +523,27 @@ export function planWithinBudget(
   const droppedByScore = ranked.filter(
     (t) => !isProtected(t) && pruning.minScore !== undefined && t.score < pruning.minScore,
   );
+  // Single-file wall-clock cap: one file cannot be split across workers, so
+  // a non-mandatory test whose estimate alone exceeds the remaining wall
+  // budget can never fit and is pruned up front.
+  const droppedByWall = ranked.filter(
+    (t) =>
+      !isProtected(t) &&
+      !(pruning.minScore !== undefined && t.score < pruning.minScore) &&
+      wallCapMs !== undefined &&
+      t.estimatedMs > wallCapMs,
+  );
   const optional = ranked
     .filter(
-      (t) => !isProtected(t) && (pruning.minScore === undefined || t.score >= pruning.minScore),
+      (t) =>
+        !isProtected(t) &&
+        !(pruning.minScore !== undefined && t.score < pruning.minScore) &&
+        !(wallCapMs !== undefined && t.estimatedMs > wallCapMs),
     )
     .sort(comparator);
 
   const run: RankedTest[] = [...mandatory];
-  const pruned: RankedTest[] = [...droppedByScore];
+  const pruned: RankedTest[] = [...droppedByScore, ...droppedByWall];
   let total = mandatory.reduce((sum, t) => sum + t.estimatedMs, 0);
   // maxTests is a hard cap on selected files; protected tests are exempt
   // (mandatory means never pruned) but count toward the cap.
@@ -439,14 +555,21 @@ export function planWithinBudget(
 
   let index = 0;
   // Per-project reserves claim their slots before the global budget fills.
+  // Already-selected mandatory tests count toward their project's quota, and
+  // a reserve never pushes the total past the budget.
   if (pruning.perProjectMin !== undefined && pruning.perProjectMin > 0) {
+    const perProjectMin = pruning.perProjectMin;
     const projectOf = options.projectOf ?? defaultBucketOf;
     const reserved = new Map<string, number>();
+    for (const taken of run) {
+      const project = projectOf(taken.file) ?? '';
+      reserved.set(project, (reserved.get(project) ?? 0) + 1);
+    }
     const rest: RankedTest[] = [];
     for (const test of optional) {
       const project = projectOf(test.file) ?? '';
       const count = reserved.get(project) ?? 0;
-      if (count < pruning.perProjectMin && !capReached()) {
+      if (count < perProjectMin && !capReached() && total + test.estimatedMs <= budgetMs) {
         reserved.set(project, count + 1);
         take(test);
       } else {
@@ -474,7 +597,17 @@ export function planWithinBudget(
   // invested second runs in the first second, under the default density
   // strategy).
   run.sort(comparator);
-  return { run, pruned, estimatedTotalMs: total, budgetMs };
+  const plan: BudgetPlan = { run, pruned, estimatedTotalMs: total, budgetMs };
+  // Wall-clock estimate: Vitest spreads files across workers, so the wall
+  // time is startup overhead plus the worse of the slowest single file and
+  // the summed durations divided across the workers.
+  const workers = options.parallelism?.workers;
+  if (workers !== undefined) {
+    const maxFileMs = run.reduce((max, t) => Math.max(max, t.estimatedMs), 0);
+    plan.estimatedWallMs =
+      (options.parallelism?.startupMs ?? 0) + Math.max(maxFileMs, total / Math.max(workers, 1));
+  }
+  return plan;
 }
 
 function comparatorFor(strategy: RankingStrategy): (a: RankedTest, b: RankedTest) => number {

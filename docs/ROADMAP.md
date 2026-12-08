@@ -1,6 +1,6 @@
 # 推进路线图（Roadmap）
 
-`vitest-plugin-budget` 采用“先在真实大型 Monorepo 闭环验证算法有效性，再抽离通用插件并双仓验证”的四阶段推进策略。
+`fast-test-prune` 采用“先在真实大型 Monorepo 闭环验证算法有效性，再抽离通用插件并双仓验证”的四阶段推进策略。
 
 ---
 
@@ -32,7 +32,7 @@
 
 ### 目标
 
-在 `vitest-plugin-budget` 仓库完成插件主体开发，消除所有 TrapMap 硬编码。
+在 `fast-test-prune` 仓库完成插件主体开发，消除所有 TrapMap 硬编码。
 
 ### 关键动作
 
@@ -88,7 +88,7 @@
   - P50 / P90 墙钟耗时对比（全量 vs 预算裁剪）；
   - Time-to-First-Failure 对比（默认顺序 vs 风险密度 Fail-Fast 排序）。
 - [ ] 完善 `README.md` 基准表、快速上手与配置文档。
-- [ ] 发布 `vitest-plugin-budget@0.1.0`。
+- [ ] 发布 `fast-test-prune@0.1.0`。
 
 ### 准出标准
 

@@ -1,6 +1,6 @@
 # 架构设计（Architecture）
 
-本文档定义 `vitest-plugin-budget` 的三层解耦架构、数据流、算法契约与 Vitest 公开 API 接入边界。
+本文档定义 `fast-test-prune` 的三层解耦架构、数据流、算法契约与 Vitest 公开 API 接入边界。
 
 ---
 
@@ -65,7 +65,7 @@
 
 ### 2.3 State：本地缓存与可观测层
 
-默认存放在项目根 `.vitest-budget/`（需加入 `.gitignore`，不入库）：
+默认存放在项目根 `.fast-test-prune/`（需加入 `.gitignore`，不入库）：
 
 - `durations.json`：按仓库相对路径索引的 EMA 耗时缓存。
 
@@ -94,13 +94,13 @@
 
 ## 4. 可选 Rust 原生内核（NAPI-RS）
 
-`crates/budget-core/` 用 Rust 重写了选测热路径，通过 NAPI-RS 暴露给 Node；**TS 内核（`src/core/`）仍是参考实现与运行时兜底**——原生绑定缺失时（未安装平台包、平台不支持、`VITEST_BUDGET_NO_NATIVE=1`），所有调用点静默回退到 TS，行为完全一致（`test/native.test.ts` 是双向对拍门禁）。
+`crates/fast-test-prune-core/` 用 Rust 重写了选测热路径，通过 NAPI-RS 暴露给 Node；**TS 内核（`src/core/`）仍是参考实现与运行时兜底**——原生绑定缺失时（未安装平台包、平台不支持、`VITEST_BUDGET_NO_NATIVE=1`），所有调用点静默回退到 TS，行为完全一致（`test/native.test.ts` 是双向对拍门禁）。
 
 ### 导出面（`src/native/binding.ts` 加载，`src/native/bridge.ts` 适配）
 
 - `planSelection` / `planWithinBudget`：多路召回、亚线性融合、风险密度排序与预算裁剪的完整移植，保留 `channels` / `weights` / `fusion` / `ranking` / `pruning` 全部输入。
 - `getChangedFiles`：基于 `gix`（gitoxide）的零子进程 diff——worktree（含 untracked）、`--staged`、`<base>...<head>`（merge-base 语义，含 rename 跟踪）。
-- `updateGraphCache` / `parseModule`：`oxc` AST 解析 + `rayon` 并行 stat/解析，解析结果以 `bincode` 持久化到 `.vitest-budget/graph.bin`。
+- `updateGraphCache` / `parseModule`：`oxc` AST 解析 + `rayon` 并行 stat/解析，解析结果以 `bincode` 持久化到 `.fast-test-prune/graph.bin`。
 
 ### 边界设计
 

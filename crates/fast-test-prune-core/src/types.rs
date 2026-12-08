@@ -72,6 +72,8 @@ pub enum EdgeKind {
     Mock,
     /// Edge observed at runtime (e.g. via importDurations).
     Runtime,
+    /// Weak edge from a path string literal found in a test file.
+    PathLiteral,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +110,12 @@ pub enum RecallReason {
         hops: u32,
         symbol_filtered: bool,
     },
+    #[serde(rename = "runtime-only")]
+    RuntimeOnly { source: String },
+    #[serde(rename = "path-literal")]
+    PathLiteral { source: String },
+    #[serde(rename = "co-change")]
+    CoChange { source: String },
     #[serde(rename = "rule")]
     Rule { rule: String },
 }
@@ -119,6 +127,9 @@ impl RecallReason {
             RecallReason::ChangedTest => "changed-test",
             RecallReason::NameMapping { .. } => "name-mapping",
             RecallReason::Dependency { .. } => "dependency",
+            RecallReason::RuntimeOnly { .. } => "runtime-only",
+            RecallReason::PathLiteral { .. } => "path-literal",
+            RecallReason::CoChange { .. } => "co-change",
             RecallReason::Rule { .. } => "rule",
         }
     }
@@ -163,6 +174,9 @@ pub struct BudgetPlan {
     pub pruned: Vec<RankedTest>,
     pub estimated_total_ms: f64,
     pub budget_ms: f64,
+    /// Wall-clock estimate: startupMs + max(maxFileMs, sumMs / workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_wall_ms: Option<f64>,
 }
 
 // ── Selection tuning inputs ───────────────────────────────────────────
@@ -174,6 +188,12 @@ pub struct ChannelsInput {
     pub name_mapping: Option<bool>,
     pub dependency: Option<bool>,
     pub config_rules: Option<bool>,
+    /// Isolated low-weight channel for runtime-observed edges. Default true.
+    pub runtime_only: Option<bool>,
+    /// Weak edges from path string literals in test files. Default true.
+    pub path_literal: Option<bool>,
+    /// Capped git co-change recall. Default true.
+    pub co_change: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -186,6 +206,12 @@ pub struct WeightsInput {
     pub dependency_base: Option<f64>,
     pub dependency_hop_decay: Option<f64>,
     pub config_rule: Option<f64>,
+    /// Score for runtime-only recalls (default 40).
+    pub runtime_only: Option<f64>,
+    /// Score for path-literal recalls (default 40).
+    pub path_literal: Option<f64>,
+    /// Base score for co-change recalls, scaled by confidence (default 60).
+    pub co_change: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -272,6 +298,16 @@ pub struct PlanSelectionInput {
     pub channels: ChannelsInput,
     pub weights: WeightsInput,
     pub fusion: FusionInput,
+    /// Capped co-change targets per changed file (top-K, time-decayed).
+    pub co_change: HashMap<String, Vec<CoChangeTarget>>,
+}
+
+/// A co-change recall target with its smoothed, time-decayed confidence.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoChangeTarget {
+    pub target: String,
+    pub confidence: f64,
 }
 
 // ── Budget planning inputs ────────────────────────────────────────────
@@ -303,6 +339,13 @@ pub struct PlanWithinBudgetInput {
     pub pruning: PruningInput,
     /// test file → project bucket for `perProjectMin` (pre-computed by JS).
     pub project_buckets: HashMap<String, String>,
+    /// Single-file wall-clock cap for non-mandatory tests (one file cannot
+    /// be split across workers): estimatedMs must be ≤ this value.
+    pub wall_cap_ms: Option<f64>,
+    /// Vitest startup overhead, for the estimatedWallMs report.
+    pub startup_ms: Option<f64>,
+    /// Effective worker count, for the estimatedWallMs report.
+    pub workers: Option<f64>,
 }
 
 // ── Diff & parse IO types ─────────────────────────────────────────────
@@ -338,4 +381,7 @@ pub struct ParsedModuleOutput {
     pub imports: Vec<ParsedImportOutput>,
     /// Exported names (sorted); contains 'default' when a default export exists.
     pub exports: Vec<String>,
+    /// Relative/package path string literals (excluding import specifiers),
+    /// used for weak `path-literal` edges in test files.
+    pub path_literals: Vec<String>,
 }

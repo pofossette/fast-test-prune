@@ -19,10 +19,11 @@ import {
   type PlanOptions,
   type SelectImpactedTestsInput,
 } from '../core/selection.js';
-import type { BudgetPlan, ReverseEdge, Selection } from '../core/types.js';
+import type { BudgetPlan, CoChangeTarget, ReverseEdge, Selection } from '../core/types.js';
 import {
   getNativeBinding,
   type NativeBinding,
+  type NativeCoChangeOptions,
   type NativeDiffFiles,
   type NativeReverseEdge,
   type NativeRuleDecision,
@@ -107,6 +108,7 @@ export function selectImpactedTestsNative(input: SelectImpactedTestsInput): Sele
       ]),
     ),
     extraGraphCandidates: [...(input.extraGraphCandidates ?? [])],
+    coChange: Object.fromEntries(input.coChange ?? new Map<string, CoChangeTarget[]>()),
     projects: [...(input.projects ?? [])],
     ruleDecisions: preMatchRuleDecisions(rules, input.changedFiles, input.allTestFiles),
     collectOptions: input.collectOptions ?? {},
@@ -139,6 +141,11 @@ export function planWithinBudgetNative(
     ranking: options.ranking ?? {},
     pruning: options.pruning ?? {},
     projectBuckets,
+    ...(options.wallCapMs !== undefined ? { wallCapMs: options.wallCapMs } : {}),
+    ...(options.parallelism?.startupMs !== undefined
+      ? { startupMs: options.parallelism.startupMs }
+      : {}),
+    ...(options.parallelism?.workers !== undefined ? { workers: options.parallelism.workers } : {}),
   });
 }
 
@@ -160,6 +167,22 @@ export function getChangedFilesNative(
   if (options.base !== undefined) nativeOptions.base = options.base;
   if (options.head !== undefined) nativeOptions.head = options.head;
   return binding.getChangedFiles({ repoRoot, options: nativeOptions });
+}
+
+/**
+ * Native capped git co-change edges (gix rev-walk). Returns null when the
+ * binding is missing or git is unavailable — the caller falls back to the TS
+ * `computeCoChange` (same semantics, git subprocess based).
+ */
+export function computeCoChangeNative(
+  repoRoot: string,
+  options: NativeCoChangeOptions = {},
+): { headSha: string; edges: Map<string, CoChangeTarget[]> } | null {
+  const binding = getNativeBinding();
+  if (binding === null) return null;
+  const output = binding.computeCoChange({ repoRoot, options });
+  if (output === null) return null;
+  return { headSha: output.headSha, edges: new Map(Object.entries(output.edges)) };
 }
 
 /** Exposed for tests/diagnostics. */

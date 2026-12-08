@@ -1,11 +1,18 @@
 //! Incremental parse cache backed by a compact bincode file
-//! (`.vitest-budget/graph.bin`).
+//! (`.fast-test-prune/graph.bin`).
 //!
 //! Unlike the TS `graph.json` cache, edges are stored at *specifier* level
 //! (unresolved): module resolution (aliases, tsconfig paths) stays in the TS
 //! adapter, so the native cache never has to duplicate resolver semantics.
 //! Files whose mtime+size are unchanged reuse their cached parse; dirty files
 //! are re-read and re-parsed in parallel (rayon + oxc).
+//!
+//! Note on serde: the persisted edge names are stored as a plain
+//! `{ star, names }` pair instead of the `types::Names` enum — `Names`'s
+//! custom `Deserialize` uses `deserialize_any`, which bincode 2 cannot decode
+//! (not self-describing). Persisting the plain pair keeps the bincode cache
+//! round-trippable; the JS-facing output converts back to `Names`
+//! (`"*"` / list) for parity with the TS shapes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,24 +25,51 @@ use crate::parser::parse_module;
 use crate::selection::is_parseable;
 use crate::types::{EdgeKind, Names};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
+
+/// Bincode-safe edge name representation (see the module doc comment).
+fn names_to_parts(names: &Names) -> (bool, Vec<String>) {
+    match names {
+        Names::Star => (true, Vec::new()),
+        Names::List(list) => (false, list.clone()),
+    }
+}
+
+fn parts_to_names(star: bool, names: Vec<String>) -> Names {
+    if star {
+        Names::Star
+    } else {
+        Names::List(names)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedEdge {
     pub specifier: String,
-    pub names: Names,
+    /// True when the edge spans the whole module surface (`Names::Star`).
+    pub star: bool,
+    /// Concrete imported names (empty when `star`).
+    pub names: Vec<String>,
     pub kind: EdgeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Imported name → re-exported name mapping. Never skipped during
+    /// serialization: bincode is a sequential (non-self-describing) format,
+    /// so a skipped field would decode as garbage (`UnexpectedEnd`).
+    #[serde(default)]
     pub reexports: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedFile {
     /// Modification time in nanoseconds since the Unix epoch (0 = unknown).
+    /// Nanosecond precision keeps rapid write→re-stat sequences (tests,
+    /// editors) deterministic on every filesystem.
     pub mtime_ns: u64,
     pub size: u64,
     pub edges: Vec<CachedEdge>,
     pub exports: Vec<String>,
+    /// Path-like string literals (weak `path-literal` edge candidates).
+    #[serde(default)]
+    pub path_literals: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -75,12 +109,24 @@ fn mtime_ns(metadata: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+/// JS-facing edge output (`names` mirrors the TS `'*' | string[]` shape).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedEdgeOutput {
+    pub specifier: String,
+    pub names: Names,
+    pub kind: EdgeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reexports: Option<BTreeMap<String, String>>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedFileOutput {
     pub path: String,
-    pub edges: Vec<CachedEdge>,
+    pub edges: Vec<ParsedEdgeOutput>,
     pub exports: Vec<String>,
+    pub path_literals: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -109,6 +155,10 @@ pub fn update_graph_cache(
     let root = Path::new(repo_root);
     let cache_file = Path::new(cache_path);
     let mut cache = load_cache(cache_file);
+    // A fresh default cache carries version 0; stamp it with the current
+    // version so the warm run's version check accepts it (otherwise every
+    // run degrades to a full rebuild).
+    cache.version = CACHE_VERSION;
 
     let files: Vec<&String> = parseable_files
         .iter()
@@ -144,7 +194,7 @@ pub fn update_graph_cache(
     }
 
     // Parallel read + parse of the dirty files.
-    let parsed: Vec<(&String, Option<(u64, u64, Vec<CachedEdge>, Vec<String>)>)> = dirty
+    let parsed: Vec<(&String, Option<(u64, u64, Vec<CachedEdge>, Vec<String>, Vec<String>)>)> = dirty
         .par_iter()
         .map(|file| {
             let result = (|| {
@@ -154,16 +204,26 @@ pub fn update_graph_cache(
                 let edges = module
                     .imports
                     .into_iter()
-                    .map(|import| CachedEdge {
-                        specifier: import.specifier,
-                        names: import.names,
-                        kind: import.kind,
-                        reexports: import
-                            .reexports
-                            .map(|r| r.into_iter().collect::<BTreeMap<_, _>>()),
+                    .map(|import| {
+                        let (star, names) = names_to_parts(&import.names);
+                        CachedEdge {
+                            specifier: import.specifier,
+                            star,
+                            names,
+                            kind: import.kind,
+                            reexports: import
+                                .reexports
+                                .map(|r| r.into_iter().collect::<BTreeMap<_, _>>()),
+                        }
                     })
                     .collect();
-                Some((mtime_ns(&stat), stat.len(), edges, module.exports))
+                Some((
+                    mtime_ns(&stat),
+                    stat.len(),
+                    edges,
+                    module.exports,
+                    module.path_literals,
+                ))
             })();
             (*file, result)
         })
@@ -171,7 +231,7 @@ pub fn update_graph_cache(
 
     let mut reparsed_files = 0usize;
     for (file, result) in parsed {
-        if let Some((mtime_ns, size, edges, exports)) = result {
+        if let Some((mtime_ns, size, edges, exports, path_literals)) = result {
             cache.files.insert(
                 file.clone(),
                 CachedFile {
@@ -179,6 +239,7 @@ pub fn update_graph_cache(
                     size,
                     edges,
                     exports,
+                    path_literals,
                 },
             );
             reparsed_files += 1;
@@ -194,8 +255,18 @@ pub fn update_graph_cache(
                 .get(file.as_str())
                 .map(|entry| ParsedFileOutput {
                     path: (*file).clone(),
-                    edges: entry.edges.clone(),
+                    edges: entry
+                        .edges
+                        .iter()
+                        .map(|edge| ParsedEdgeOutput {
+                            specifier: edge.specifier.clone(),
+                            names: parts_to_names(edge.star, edge.names.clone()),
+                            kind: edge.kind,
+                            reexports: edge.reexports.clone(),
+                        })
+                        .collect(),
                     exports: entry.exports.clone(),
+                    path_literals: entry.path_literals.clone(),
                 })
         })
         .collect();
@@ -215,7 +286,7 @@ mod tests {
 
     fn temp_repo() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "budget-core-cache-test-{}-{}",
+            "fast-test-prune-cache-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -238,7 +309,7 @@ mod tests {
         let repo = temp_repo();
         write(&repo, "src/a.ts", "import { x } from './leaf';\nexport const a = x;");
         write(&repo, "src/leaf.ts", "export const x = 1;");
-        let cache_path = repo.join(".vitest-budget/graph.bin");
+        let cache_path = repo.join(".fast-test-prune/graph.bin");
         let files = vec!["src/a.ts".to_string(), "src/leaf.ts".to_string()];
 
         let first = update_graph_cache(repo.to_str().unwrap(), &files, cache_path.to_str().unwrap());
@@ -250,7 +321,7 @@ mod tests {
         assert_eq!(a.edges[0].specifier, "./leaf");
         assert_eq!(a.exports, vec!["a".to_string()]);
 
-        // Warm run: no re-parses.
+        // Warm run: no re-parses (the bincode cache round-trips).
         let warm = update_graph_cache(repo.to_str().unwrap(), &files, cache_path.to_str().unwrap());
         assert_eq!(warm.reparsed_files, 0);
         assert_eq!(warm.cache_hits, 2);
@@ -286,3 +357,5 @@ mod tests {
         fs::remove_dir_all(&repo).ok();
     }
 }
+
+

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const IGNORED_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git', '.vitest-budget']);
+const IGNORED_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git', '.fast-test-prune']);
 
 /** Recursively collect *.md files, skipping ignored directories. */
 function collectMarkdown(dir) {

@@ -20,7 +20,7 @@ import type { BudgetPlan, Selection } from '../src/core/types.js';
 let dir: string;
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), 'vitest-budget-state-'));
+  dir = mkdtempSync(join(tmpdir(), 'fast-test-prune-state-'));
 });
 
 afterAll(() => {

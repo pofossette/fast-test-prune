@@ -1,11 +1,11 @@
 {
-  "name": "vitest-plugin-budget-linux-x64-gnu",
+  "name": "fast-test-prune-linux-x64-gnu",
   "version": "0.1.0",
-  "description": "Prebuilt native core (linux-x64-gnu) for vitest-plugin-budget.",
+  "description": "Prebuilt native core (linux-x64-gnu) for fast-test-prune.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+    "url": "git+https://github.com/pofossette/fast-test-prune.git"
   },
   "os": [
     "linux"
@@ -13,9 +13,9 @@
   "cpu": [
     "x64"
   ],
-  "main": "vitest-plugin-budget.linux-x64-gnu.node",
+  "main": "fast-test-prune.linux-x64-gnu.node",
   "files": [
-    "vitest-plugin-budget.linux-x64-gnu.node"
+    "fast-test-prune.linux-x64-gnu.node"
   ],
   "publishConfig": {
     "access": "public"

@@ -1,5 +1,5 @@
 /**
- * `vitest-budget` CLI: parses its own flags (Vitest's CLI rejects unknown
+ * `fast-test-prune` CLI: parses its own flags (Vitest's CLI rejects unknown
  * flags like `--explain`) and runs the pure core planner against a repo.
  */
 
@@ -37,9 +37,12 @@ describe('parseCliArgs', () => {
       '--disable-channel=nameMapping',
       '--disable-channel',
       'configRules',
+      '--disable-channel',
+      'coChange',
       '--weight',
       'dependencyBase=120',
       '--weight=changedTest=90',
+      '--weight=coChange=70',
       '--fusion',
       'sum',
       '--fusion-factor=0.5',
@@ -53,8 +56,8 @@ describe('parseCliArgs', () => {
       '95',
       '--per-project-min=2',
     ]);
-    expect(options.channels).toEqual({ nameMapping: false, configRules: false });
-    expect(options.weights).toEqual({ dependencyBase: 120, changedTest: 90 });
+    expect(options.channels).toEqual({ nameMapping: false, configRules: false, coChange: false });
+    expect(options.weights).toEqual({ dependencyBase: 120, changedTest: 90, coChange: 70 });
     expect(options.fusion).toEqual({ mode: 'sum', secondChannelFactor: 0.5 });
     expect(options.ranking).toEqual({ strategy: 'score' });
     expect(options.pruning).toEqual({
@@ -64,6 +67,10 @@ describe('parseCliArgs', () => {
       guaranteedScore: 95,
       perProjectMin: 2,
     });
+  });
+
+  it('accepts noisy-or fusion (the default mode)', () => {
+    expect(parseCliArgs(['--fusion', 'noisy-or']).fusion).toEqual({ mode: 'noisy-or' });
   });
 
   it('rejects invalid tuning values', () => {
@@ -104,7 +111,7 @@ describe('runCli', () => {
       savedEnv[key] = process.env[key];
       delete process.env[key];
     }
-    repo = mkdtempSync(join(tmpdir(), 'vitest-budget-cli-'));
+    repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-cli-'));
     git(['init', '--quiet', '-b', 'main']);
     git(['config', 'user.email', 'test@example.com']);
     git(['config', 'user.name', 'Test']);
@@ -120,7 +127,8 @@ describe('runCli', () => {
     );
     git(['add', '.']);
     git(['commit', '--quiet', '-m', 'init']);
-    // Change src/foo.ts → foo.test.ts is impacted; bar.test.ts is not.
+    // Change src/foo.ts → foo.test.ts is impacted; bar.test.ts only via the
+    // capped co-change channel (everything shares the init commit).
     write('src/foo.ts', 'export const foo = 42;\n');
   });
 
@@ -133,26 +141,33 @@ describe('runCli', () => {
   });
 
   it('--explain prints the trace with the impacted test selected', () => {
-    const { code, output } = run(['--explain', '--budget', '15s']);
+    const { code, output } = run(['--explain', '--budget', '15s', '--disable-channel', 'coChange']);
     expect(code).toBe(0);
-    expect(output).toContain('[vitest-budget:explain] mode=budget');
+    expect(output).toContain('[fast-test-prune:explain] mode=budget');
     expect(output).toContain('run    score=');
     expect(output).toContain('test/foo.test.ts');
     // bar.test.ts is not impacted and must not appear in the plan.
     expect(output).not.toContain('test/bar.test.ts');
   });
 
-  it('without --explain prints only the summary line', () => {
-    const { code, output } = run(['--budget', '15s']);
+  it('co-change recall includes historically co-committed tests', () => {
+    const { code, output } = run(['--explain', '--budget', '15s']);
     expect(code).toBe(0);
-    expect(output).toContain('[vitest-budget] selected=1');
-    expect(output).not.toContain('[vitest-budget:explain]');
+    expect(output).toContain('test/bar.test.ts');
+    expect(output).toContain('cochange:src/foo.ts');
+  });
+
+  it('without --explain prints only the summary line', () => {
+    const { code, output } = run(['--budget', '15s', '--disable-channel', 'coChange']);
+    expect(code).toBe(0);
+    expect(output).toContain('[fast-test-prune] selected=1');
+    expect(output).not.toContain('[fast-test-prune:explain]');
   });
 
   it('--help prints usage and exits 0', () => {
     const { code, output } = run(['--help']);
     expect(code).toBe(0);
-    expect(output).toContain('Usage: vitest-budget');
+    expect(output).toContain('Usage: fast-test-prune');
   });
 
   it('unknown flags are a usage error (exit 2), not a crash', () => {
@@ -171,6 +186,6 @@ describe('runCli', () => {
   it('never writes to the state directory (read-only)', async () => {
     const { existsSync } = await import('node:fs');
     run(['--explain']);
-    expect(existsSync(join(repo, '.vitest-budget'))).toBe(false);
+    expect(existsSync(join(repo, '.fast-test-prune'))).toBe(false);
   });
 });

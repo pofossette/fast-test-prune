@@ -7,11 +7,12 @@
  * the first sort() call so the actual collected test files are known.
  */
 
+import { execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import type { Vitest } from 'vitest/node';
-
+import { computeCoChange, loadCoChangeCache, saveCoChangeCache } from '../core/cochange.js';
 import {
   getChangedFilesWithPatch,
   isTestFile,
@@ -45,6 +46,7 @@ import {
 } from '../core/state.js';
 import type {
   BudgetPlan,
+  CoChangeTarget,
   ImportGraph,
   PruningConstraints,
   RankingOptions,
@@ -56,6 +58,7 @@ import type {
 import { parseBudgetMs } from '../core/types.js';
 import { getNativeBinding } from '../native/binding.js';
 import {
+  computeCoChangeNative,
   getChangedFilesNative,
   planWithinBudgetNative,
   selectImpactedTestsNative,
@@ -65,7 +68,7 @@ import { createResolver, extractProjectContexts, type ProjectContext } from './r
 export interface BudgetPluginOptions {
   /** Wall-clock budget: '15s', '15000ms', or seconds as a number. */
   budget?: string | number;
-  /** State directory relative to the repo root. Default '.vitest-budget'. */
+  /** State directory relative to the repo root. Default '.fast-test-prune'. */
   stateDir?: string;
   maxHops?: number;
   fanOutThreshold?: number;
@@ -80,8 +83,20 @@ export interface BudgetPluginOptions {
   channels?: RecallChannels;
   /** Per-channel score weight overrides. */
   weights?: RecallWeights;
-  /** Multi-channel score fusion (default: sublinear, factor 0.25). */
+  /** Multi-channel score fusion (default: noisy-or). */
   fusion?: ScoreFusion;
+  /**
+   * Capped git co-change recall tuning. `enabled: false` disables the
+   * channel entirely; the rest mirrors `CoChangeOptions`. Default: enabled.
+   */
+  coChange?: {
+    enabled?: boolean;
+    windowDays?: number;
+    maxCommits?: number;
+    megaCommitLimit?: number;
+    lambda?: number;
+    topK?: number;
+  };
   /** Budget-claim order (default: density). */
   ranking?: RankingOptions;
   /** Flexible pruning constraints alongside the time budget. */
@@ -118,6 +133,8 @@ interface WarmState {
   universe: Set<string>;
   graph: ImportGraph | null;
   touchedSymbols: Map<string, Set<string> | null>;
+  /** Capped git co-change edges (null when disabled or git unavailable). */
+  coChange: Map<string, CoChangeTarget[]> | null;
   /** Milliseconds spent computing this state (excludes plan() finalize). */
   durationMs: number;
 }
@@ -141,8 +158,9 @@ export interface PlannedSession {
   toRel(absPath: string): string;
 }
 
-const DEFAULT_STATE_DIR = '.vitest-budget';
-const DEFAULT_STARTUP_MS = 2_000;
+const DEFAULT_STATE_DIR = '.fast-test-prune';
+/** Default fixed Vitest startup overhead subtracted from the wall budget (ms). */
+export const DEFAULT_STARTUP_MS = 2_000;
 const DEFAULT_SHADOW_BUDGET_MS = 15_000;
 
 function truthy(value: string | undefined): boolean {
@@ -288,7 +306,10 @@ export class BudgetSession {
         ? { ...nativeDiff, patchByFile: new Map<string, string>() }
         : getChangedFilesWithPatch(repoRoot, diffOptions);
 
-    const base: Omit<WarmState, 'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols'> = {
+    const base: Omit<
+      WarmState,
+      'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols' | 'coChange'
+    > = {
       mode,
       budgetMs,
       projects,
@@ -317,6 +338,7 @@ export class BudgetSession {
         universe: new Set(),
         graph: null,
         touchedSymbols: new Map(),
+        coChange: null,
         changedFiles: [],
         deletedFiles: [],
         durationMs: performance.now() - startedAt,
@@ -337,6 +359,7 @@ export class BudgetSession {
         universe: new Set(),
         graph: null,
         touchedSymbols: new Map(),
+        coChange: null,
         changedFiles: [],
         deletedFiles: [],
         durationMs: performance.now() - startedAt,
@@ -369,10 +392,42 @@ export class BudgetSession {
       universe,
       graph,
       touchedSymbols,
+      coChange: this.coChangeEdges(join(stateDirAbs, 'cochange.json')),
       changedFiles: diff.changed,
       deletedFiles: diff.deleted,
       durationMs: performance.now() - startedAt,
     };
+  }
+
+  /**
+   * Capped git co-change edges for the co-change recall channel, cached by
+   * HEAD sha at `<stateDir>/cochange.json`. Native gix walk first, TS git-
+   * subprocess fallback; null when disabled or git is unavailable (fail open).
+   */
+  private coChangeEdges(cachePath: string): Map<string, CoChangeTarget[]> | null {
+    const option = this.options.coChange;
+    if (option?.enabled === false) return null;
+    let headSha: string;
+    try {
+      headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: this.repoRoot,
+        encoding: 'utf8',
+      }).trim();
+    } catch {
+      return null;
+    }
+    const cached = loadCoChangeCache(cachePath);
+    if (cached !== null && cached.headSha === headSha) return cached.edges;
+    const { enabled: _enabled, ...tunable } = option ?? {};
+    const output =
+      computeCoChangeNative(this.repoRoot, tunable) ?? computeCoChange(this.repoRoot, tunable);
+    if (output === null) return null;
+    try {
+      saveCoChangeCache(cachePath, output);
+    } catch {
+      // Cache write is best-effort; a failed write must not lose the edges.
+    }
+    return output.edges;
   }
 
   /**
@@ -416,6 +471,7 @@ export class BudgetSession {
         graph: warm.graph,
         touchedSymbols: warm.touchedSymbols,
         extraGraphCandidates: diffDeleted.filter((f) => !isTestFile(f)),
+        coChange: warm.coChange ?? undefined,
         projects,
         rules: this.options.rules,
         collectOptions,
@@ -432,7 +488,10 @@ export class BudgetSession {
       selection.changedFiles = [...diffChanged, ...diffDeleted];
 
       if (!selection.global) {
-        const budget = effectiveBudgetMs(budgetMs ?? 0, this.options);
+        const wallBudgetMs = budgetMs ?? 0;
+        const startupMs = this.options.startupMs ?? DEFAULT_STARTUP_MS;
+        const workers = resolveWorkers(this.options);
+        const budget = effectiveBudgetMs(wallBudgetMs, this.options);
         const estimate = (file: string): number =>
           durationForMs(durationStore, file, fileBytes(this.repoRoot, file));
         const planOptions = {
@@ -440,6 +499,11 @@ export class BudgetSession {
           pruning: this.options.pruning,
           projectOf: (path: string) =>
             projects.find((p) => path.startsWith(p.prefix))?.prefix ?? defaultBucketOf(path),
+          // Single-file wall-clock cap: one file cannot be split across
+          // workers, so a non-mandatory file longer than the remaining wall
+          // budget can never fit.
+          wallCapMs: Math.max(wallBudgetMs - startupMs, 1_000),
+          parallelism: { startupMs, workers },
         };
         plan = native
           ? planWithinBudgetNative(selection, estimate, budget, planOptions)
@@ -515,10 +579,14 @@ function fileBytes(repoRoot: string, file: string): number {
  * theoretical ratio).
  */
 export function effectiveBudgetMs(budgetMs: number, options: BudgetPluginOptions): number {
-  const workers =
-    options.workers !== undefined
-      ? Math.max(1, Math.floor(options.workers))
-      : Math.max(1, Math.floor(cpus().length * 0.35));
+  const workers = resolveWorkers(options);
   const startupMs = options.startupMs ?? DEFAULT_STARTUP_MS;
   return Math.max(budgetMs - startupMs, 1_000) * workers;
+}
+
+/** Worker-count estimate: 0.35 × CPU cores (min 1), overridable. */
+export function resolveWorkers(options: BudgetPluginOptions): number {
+  return options.workers !== undefined
+    ? Math.max(1, Math.floor(options.workers))
+    : Math.max(1, Math.floor(cpus().length * 0.35));
 }

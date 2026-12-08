@@ -29,7 +29,7 @@ describe('createResolver: aliases and tsconfig paths', () => {
   };
 
   beforeEach(() => {
-    repo = mkdtempSync(join(tmpdir(), 'vitest-budget-resolver-'));
+    repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-resolver-'));
   });
 
   afterEach(() => {
@@ -205,7 +205,7 @@ describe('BudgetSequencer + BudgetReporter', () => {
       savedEnv[key] = process.env[key];
       delete process.env[key];
     }
-    repo = mkdtempSync(join(tmpdir(), 'vitest-budget-adapter-'));
+    repo = mkdtempSync(join(tmpdir(), 'fast-test-prune-adapter-'));
     git(['init', '--quiet', '-b', 'main']);
     git(['config', 'user.email', 'test@example.com']);
     git(['config', 'user.name', 'Test']);
@@ -228,7 +228,10 @@ describe('BudgetSequencer + BudgetReporter', () => {
     git(['commit', '--quiet', '-m', 'init']);
     // Change src/foo.ts → foo.test.ts is impacted; bar/unrelated are not.
     write('src/foo.ts', 'export const foo = 42;\n');
-    setActiveOptions({ workers: 1 });
+    // These tests assert exact run sets; pin the co-change channel off (it is
+    // covered by a dedicated test below — the single init commit would
+    // otherwise recall every co-committed file).
+    setActiveOptions({ workers: 1, coChange: { enabled: false } });
   });
 
   afterEach(() => {
@@ -254,6 +257,26 @@ describe('BudgetSequencer + BudgetReporter', () => {
     expect(files).toEqual([join(repo, 'test/foo.test.ts')]);
   });
 
+  it('co-change recall includes historically co-committed tests when enabled', async () => {
+    process.env.VITEST_BUDGET = '60s';
+    // Everything was committed together in the init commit, so changing
+    // src/foo.ts recalls bar/unrelated via capped co-change edges.
+    setActiveOptions({ workers: 1 });
+    const ctx = fakeCtx();
+    const sequencer = new BudgetSequencer(ctx);
+    const specs = [
+      fakeSpec('test/foo.test.ts'),
+      fakeSpec('test/bar.test.ts'),
+      fakeSpec('test/unrelated.test.ts'),
+    ];
+    const sorted = await sequencer.sort(specs);
+    expect(sorted.map((s) => s.moduleId)).toContain(join(repo, 'test/foo.test.ts'));
+    expect(sorted.map((s) => s.moduleId)).toContain(join(repo, 'test/bar.test.ts'));
+    // The init commit holds 6 files, so src/foo.ts has 5 equal-confidence
+    // co-change targets — topK = 4 caps the tail (test/unrelated.test.ts).
+    expect(sorted.map((s) => s.moduleId)).not.toContain(join(repo, 'test/unrelated.test.ts'));
+  });
+
   it('keeps all specs when a build-critical config changed (global fallback)', async () => {
     process.env.VITEST_BUDGET = '5s';
     write('package.json', '{"name":"x"}\n');
@@ -275,9 +298,9 @@ describe('BudgetSequencer + BudgetReporter', () => {
     write('src/bar.ts', 'export const bar = 3;\n');
     const ctx = fakeCtx();
     // Seed durations: bar.test.ts slow, foo.test.ts fast.
-    mkdirSync(join(repo, '.vitest-budget'), { recursive: true });
+    mkdirSync(join(repo, '.fast-test-prune'), { recursive: true });
     writeFileSync(
-      join(repo, '.vitest-budget', 'durations.json'),
+      join(repo, '.fast-test-prune', 'durations.json'),
       JSON.stringify({
         version: 1,
         updatedAt: '',
@@ -326,12 +349,18 @@ describe('BudgetSequencer + BudgetReporter', () => {
     reporter.onInit(ctx);
 
     const dynDep = join(repo, 'src', 'dyn.ts');
+    // fooDep is statically reachable from foo.test.ts (it imports src/foo.ts
+    // directly) — the reporter must filter it out of the runtime channel.
+    const fooDep = join(repo, 'src', 'foo.ts');
     // fooModule simulates a failing module with a dynamic-import observation.
     const fooModule = createTestModuleDouble({
       moduleId: join(repo, 'test/foo.test.ts'),
       durationMs: 321,
       ok: false,
-      importDurations: { [dynDep]: { selfTime: 1, totalTime: 2 } },
+      importDurations: {
+        [dynDep]: { selfTime: 1, totalTime: 2 },
+        [fooDep]: { selfTime: 1, totalTime: 2 },
+      },
     });
     const barModule = createTestModuleDouble({
       moduleId: join(repo, 'test/bar.test.ts'),
@@ -347,21 +376,28 @@ describe('BudgetSequencer + BudgetReporter', () => {
 
     // durations.json: both modules recorded (EMA write-back).
     const durations = JSON.parse(
-      readFileSync(join(repo, '.vitest-budget', 'durations.json'), 'utf8'),
+      readFileSync(join(repo, '.fast-test-prune', 'durations.json'), 'utf8'),
     ) as { durations: Record<string, number> };
     expect(durations.durations['test/foo.test.ts']).toBeGreaterThan(0);
     expect(durations.durations['test/bar.test.ts']).toBeGreaterThan(0);
 
-    // graph.json: runtime edge from the test module to src/dyn.ts.
-    const graph = JSON.parse(readFileSync(join(repo, '.vitest-budget', 'graph.json'), 'utf8')) as {
+    // graph.json: runtime edge from the test module to src/dyn.ts only —
+    // src/foo.ts is statically reachable and must stay out of the runtime
+    // channel (importDurations is the transitive module-load closure).
+    const graph = JSON.parse(
+      readFileSync(join(repo, '.fast-test-prune', 'graph.json'), 'utf8'),
+    ) as {
       files: Record<string, { edges: { target: string; runtime?: boolean }[] }>;
     };
     expect(
       graph.files['test/foo.test.ts']?.edges.some((e) => e.runtime && e.target === 'src/dyn.ts'),
     ).toBe(true);
+    expect(
+      graph.files['test/foo.test.ts']?.edges.some((e) => e.runtime && e.target === 'src/foo.ts'),
+    ).toBe(false);
 
     // stats.jsonl: shadow record with recall of the failed foo module.
-    const statsLines = readFileSync(join(repo, '.vitest-budget', 'stats.jsonl'), 'utf8')
+    const statsLines = readFileSync(join(repo, '.fast-test-prune', 'stats.jsonl'), 'utf8')
       .trim()
       .split('\n');
     expect(statsLines).toHaveLength(1);
@@ -390,7 +426,7 @@ describe('BudgetSequencer + BudgetReporter', () => {
     reporter.onTestModuleEnd(mod);
     reporter.onTestRunEnd([mod]);
     const record = JSON.parse(
-      readFileSync(join(repo, '.vitest-budget', 'stats.jsonl'), 'utf8').trim(),
+      readFileSync(join(repo, '.fast-test-prune', 'stats.jsonl'), 'utf8').trim(),
     ) as { mode: string; selectedCount: number; changedCount: number };
     expect(record.mode).toBe('budget');
     expect(record.selectedCount).toBeGreaterThanOrEqual(1);

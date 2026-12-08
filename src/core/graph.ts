@@ -9,9 +9,12 @@
  * selector must recall.
  *
  * Edges carry a kind (`import` / `reexport` / `reexport-all` / `dynamic` /
- * `mock` / `runtime`) so the reverse traversal can propagate the *affected
- * export symbol set* through re-export barrels instead of dropping it at
- * the first barrel hop.
+ * `mock` / `runtime` / `path-literal`) so the reverse traversal can
+ * propagate the *affected export symbol set* through re-export barrels
+ * instead of dropping it at the first barrel hop. `runtime` edges never
+ * join traversal (isolated runtime-only recall channel); `path-literal`
+ * edges are weak single-hop edges derived from path string literals in test
+ * files.
  */
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -22,7 +25,7 @@ import type { EdgeKind, ImportGraph, RepoPath, ReverseEdge } from './types.js';
 
 export type { EdgeKind, ImportGraph, ReverseEdge } from './types.js';
 
-export const PARSEABLE_RE = /\.(?:tsx?|jsx?|mjs)$/;
+export const PARSEABLE_RE = /\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 // ── Resolution ────────────────────────────────────────────────────────
 
@@ -61,6 +64,33 @@ export function createRelativeResolver(universe: Set<string>): Resolver {
   };
 }
 
+// ── Path-literal weak edges ───────────────────────────────────────────
+
+const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+
+/**
+ * Resolve path-like string literals found in a test file against the
+ * universe: relative to the test file's directory and repo-root-relative.
+ * At most 1 literal hop is ever traversed (see collectDependents).
+ */
+function resolvePathLiterals(
+  file: string,
+  literals: readonly string[],
+  universe: Set<string>,
+): string[] {
+  const targets = new Set<string>();
+  for (const literal of literals) {
+    const candidates = literal.startsWith('.')
+      ? [posix.normalize(posix.join(posix.dirname(file), literal))]
+      : [literal];
+    for (const base of candidates) {
+      const hit = resolveCandidate(base, universe);
+      if (hit !== undefined && hit !== file) targets.add(hit);
+    }
+  }
+  return [...targets];
+}
+
 // ── Graph construction ────────────────────────────────────────────────
 
 export interface BuildGraphOptions {
@@ -92,14 +122,31 @@ export function buildImportGraph(options: BuildGraphOptions): ImportGraph {
       // target so surviving importers still light up.
       continue;
     }
-    for (const parsed of parseModule(content, file).imports) {
-      const resolved = options.resolve(file, parsed.specifier);
+    const parsed = parseModule(content, file);
+    const staticTargets = new Set<string>();
+    for (const parsedImport of parsed.imports) {
+      const resolved = options.resolve(file, parsedImport.specifier);
       if (!resolved || resolved === file || !fileSet.has(resolved)) continue;
+      staticTargets.add(resolved);
       const list = reverse.get(resolved) ?? [];
-      const edge: ReverseEdge = { importer: file, names: parsed.names, kind: parsed.kind };
-      if (parsed.reexports !== undefined) edge.reexports = parsed.reexports;
+      const edge: ReverseEdge = {
+        importer: file,
+        names: parsedImport.names,
+        kind: parsedImport.kind,
+      };
+      if (parsedImport.reexports !== undefined) edge.reexports = parsedImport.reexports;
       list.push(edge);
       reverse.set(resolved, list);
+    }
+    // Weak path-literal edges: only in test files, and never duplicating a
+    // static edge to the same target.
+    if (TEST_FILE_RE.test(file) && parsed.pathLiterals.length > 0) {
+      for (const target of resolvePathLiterals(file, parsed.pathLiterals, fileSet)) {
+        if (staticTargets.has(target)) continue;
+        const list = reverse.get(target) ?? [];
+        list.push({ importer: file, names: '*', kind: 'path-literal' });
+        reverse.set(target, list);
+      }
     }
   }
   return { reverse, files: fileSet };
@@ -228,10 +275,12 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
     }
 
     const edges: CachedEdge[] = [];
+    const staticTargets = new Set<string>();
     const parsed = parseModule(content, file);
     for (const parsedImport of parsed.imports) {
       const resolved = options.resolve(file, parsedImport.specifier);
       if (!resolved || resolved === file || !universe.has(resolved)) continue;
+      staticTargets.add(resolved);
       const edge: CachedEdge = {
         target: resolved,
         names: parsedImport.names,
@@ -239,6 +288,14 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
       };
       if (parsedImport.reexports !== undefined) edge.reexports = parsedImport.reexports;
       edges.push(edge);
+    }
+    // Weak path-literal edges (test files only; never duplicating a static
+    // edge to the same target).
+    if (TEST_FILE_RE.test(file)) {
+      for (const target of resolvePathLiterals(file, parsed.pathLiterals, universe)) {
+        if (staticTargets.has(target)) continue;
+        edges.push({ target, names: '*', kind: 'path-literal' });
+      }
     }
     cache.files[file] = {
       mtimeMs,
@@ -288,28 +345,69 @@ export function graphFromCache(cache: GraphCache, universe: Set<string>): Import
 }
 
 /**
+ * All files reachable from `start` through static AST edges only (runtime
+ * edges excluded), ignoring symbol filtering. Used to isolate runtime-
+ * observed edges: an `importDurations` target already reachable statically
+ * must not become a `runtime` edge (the static path already covers it).
+ */
+export function staticReachableFrom(cache: GraphCache, start: string): Set<string> {
+  const reachable = new Set<string>([start]);
+  const stack = [start];
+  while (stack.length > 0) {
+    const file = stack.pop()!;
+    for (const edge of cache.files[file]?.edges ?? []) {
+      if (edge.runtime) continue;
+      if (reachable.has(edge.target)) continue;
+      reachable.add(edge.target);
+      stack.push(edge.target);
+    }
+  }
+  return reachable;
+}
+
+/**
  * Merge runtime-observed edges (e.g. from Vitest importDurations) into the
- * cache. These cover dynamic `import()` / `vi.importActual` chains that
- * static analysis cannot see. Edges are marked `runtime` so re-parsing never
- * loses them. Returns the number of new edges added.
+ * cache, covering dynamic `import()` / `vi.importActual` chains that static
+ * analysis cannot see. Vitest's importDurations is the transitive module-load
+ * closure, so callers must pre-filter targets already reachable statically
+ * (see `staticReachableFrom`) — every entry is stored in the isolated
+ * `runtime` channel, never as a symbol '*' dependency edge.
+ *
+ * Runtime edges are overwritten per importer on each run (stale observations
+ * for that test file are replaced wholesale).
  */
 export function mergeRuntimeEdges(
   cache: GraphCache,
   edges: readonly { importer: RepoPath; target: RepoPath }[],
   universe: Set<string>,
 ): number {
-  let added = 0;
+  const byImporter = new Map<string, string[]>();
   for (const { importer, target } of edges) {
     if (importer === target) continue;
     if (!universe.has(importer) || !universe.has(target)) continue;
+    const list = byImporter.get(importer) ?? [];
+    if (!list.includes(target)) list.push(target);
+    byImporter.set(importer, list);
+  }
+
+  let added = 0;
+  for (const [importer, targets] of byImporter) {
     const entry = cache.files[importer] ?? { mtimeMs: 0, size: 0, edges: [] };
-    const exists = entry.edges.some(
-      (e) => e.target === target && (e.kind === 'runtime' || e.names === '*'),
-    );
-    if (exists) continue;
-    entry.edges.push({ target, names: '*', kind: 'runtime', runtime: true });
-    cache.files[importer] = entry;
-    added += 1;
+    // Per-test overwrite: drop stale runtime edges before re-recording.
+    const staticEdges = entry.edges.filter((e) => !e.runtime);
+    const seen = new Set<string>();
+    entry.edges = staticEdges;
+    for (const target of targets) {
+      if (seen.has(target)) continue;
+      // A static edge to the same target already covers it.
+      if (staticEdges.some((e) => e.target === target)) continue;
+      seen.add(target);
+      entry.edges.push({ target, names: '*', kind: 'runtime', runtime: true });
+      added += 1;
+    }
+    if (entry.edges.length > 0 || cache.files[importer] !== undefined) {
+      cache.files[importer] = entry;
+    }
   }
   return added;
 }
@@ -327,6 +425,8 @@ export interface DependentHit {
   symbolFiltered: boolean;
   /** The changed file this dependent was reached from. */
   origin: string;
+  /** True when the path traversed a `path-literal` weak edge (terminal). */
+  viaLiteral: boolean;
 }
 
 export interface CollectDependentsOptions {
@@ -353,7 +453,7 @@ export const DEFAULT_COLLECT_OPTIONS: Omit<
   fanOutNeighborCap: 50,
 };
 
-const DEFAULT_TEST_RE = /\.(?:test|spec)\.(?:tsx?|jsx?|mjs)$/;
+const DEFAULT_TEST_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 /** Default project bucket: the first two *directory* segments (e.g. `packages/foo`). */
 export function defaultBucketOf(path: string): string {
@@ -417,8 +517,9 @@ function propagateSymbols(symbols: ActiveSymbols, edge: ReverseEdge): ActiveSymb
     }
     return mapped;
   }
-  // import/dynamic/mock/runtime: the module is consumed internally, so any
-  // of the consumer's exports may change behavior — cannot stay symbol-precise.
+  // import/dynamic/mock/path-literal: the module is consumed internally, so
+  // any of the consumer's exports may change behavior — cannot stay
+  // symbol-precise. (runtime edges are never traversed; see below.)
   return '*';
 }
 
@@ -426,13 +527,74 @@ function edgeHit(symbols: ActiveSymbols, edge: ReverseEdge): boolean {
   return symbols === '*' || edge.names === '*' || edge.names.some((name) => symbols.has(name));
 }
 
+/** Per-node lattice state: shortest hops and the union of expanded symbols. */
+interface VisitState {
+  minHops: number;
+  symbols: '*' | Set<string>;
+}
+
+/**
+ * Would an arrival carrying `symbols` at `hops` add anything to the visited
+ * lattice? Returns (shorter, delta): `shorter` when hops improve the recorded
+ * minimum, `delta` = the symbols not yet expanded (null when fully covered).
+ * An arrival is redundant iff !shorter && delta === null.
+ */
+function arrivalDelta(
+  visited: Map<string, VisitState>,
+  file: string,
+  hops: number,
+  symbols: ActiveSymbols,
+): { shorter: boolean; delta: ActiveSymbols | null } {
+  const state = visited.get(file);
+  if (!state) return { shorter: true, delta: symbols };
+  const shorter = hops < state.minHops;
+  let delta: ActiveSymbols | null = null;
+  if (symbols === '*') {
+    if (state.symbols !== '*') delta = '*';
+  } else if (state.symbols !== '*') {
+    // Hoist to a local: TS narrowing of property accesses is not preserved
+    // inside closures.
+    const seen: Set<string> = state.symbols;
+    const diff = new Set([...symbols].filter((name) => !seen.has(name)));
+    if (diff.size > 0) delta = diff;
+  }
+  return { shorter, delta };
+}
+
+/** Merge an arrival into the visited lattice state. */
+function recordVisit(
+  visited: Map<string, VisitState>,
+  file: string,
+  hops: number,
+  symbols: ActiveSymbols,
+): void {
+  const state = visited.get(file);
+  if (!state) {
+    visited.set(file, { minHops: hops, symbols: symbols === '*' ? '*' : new Set(symbols) });
+    return;
+  }
+  state.minHops = Math.min(state.minHops, hops);
+  if (symbols === '*' || state.symbols === '*') {
+    state.symbols = '*';
+  } else {
+    for (const name of symbols) state.symbols.add(name);
+  }
+}
+
 /**
  * BFS over reverse import edges from the changed files, carrying the
  * affected export-symbol set along the path: a touched `{Foo}` in a leaf
  * module stays `{Foo}` through `export * from` barrels, so high-fan-out
  * barrels filter their hundreds of importers by who actually imports `Foo`
- * instead of truncating alphabetically. When symbols are unknown ('*'),
- * fan-out is bounded by capNeighbors; hop count bounds the total depth.
+ * instead of truncating alphabetically.
+ *
+ * The visited state is a per-node lattice `(minHops, expandedSymbols)`:
+ * arrivals are expanded only when they carry strictly shorter hops or unseen
+ * symbols (e.g. `{Foo}` then `{Bar}` from two changed leaves hitting the same
+ * barrel), and only the delta symbols propagate downstream. `runtime` edges
+ * are never traversed (they live in the isolated runtime-only recall
+ * channel); `path-literal` edges are traversable once (at most one literal
+ * hop per path) and mark their arrival terminal.
  */
 export function collectDependents(
   graph: ImportGraph,
@@ -448,6 +610,7 @@ export function collectDependents(
     symbols: ActiveSymbols;
     filtered: boolean;
     origin: string;
+    viaLiteral: boolean;
   }
 
   const hits = new Map<string, DependentHit>();
@@ -460,32 +623,32 @@ export function collectDependents(
       symbols: touched != null && touched.size > 0 ? touched : '*',
       filtered: false,
       origin: file,
+      viaLiteral: false,
     });
   }
-  const minHops = new Map<string, number>([...changedFiles].map((f) => [f, 0]));
-  // File → hops at which it was expanded with '*' symbols. A later narrow-set
-  // visit adds nothing once the unfiltered one ran at no-more hops, and an
-  // unfiltered visit must still run even if a narrow one happened first.
-  const expandedStarAt = new Map<string, number>();
+  const changedSet = new Set(changedFiles);
+  const visited = new Map<string, VisitState>();
 
   while (queue.length > 0) {
-    const { file, hops, symbols, filtered, origin } = queue.shift()!;
-    if (symbols === '*') {
-      const starAt = expandedStarAt.get(file);
-      if (starAt !== undefined && starAt <= hops) continue;
-    } else {
-      // Stale narrow entry: a shorter path, or an unfiltered expansion, won.
-      if ((minHops.get(file) ?? 0) < hops) continue;
-      const starAt = expandedStarAt.get(file);
-      if (starAt !== undefined && starAt <= hops) continue;
-    }
+    const { file, hops, symbols, filtered, origin, viaLiteral } = queue.shift()!;
+    const { shorter, delta } = arrivalDelta(visited, file, hops, symbols);
+    if (!shorter && delta === null) continue;
+    recordVisit(visited, file, hops, symbols);
     if (hops >= options.maxHops) continue;
-    if (symbols === '*') expandedStarAt.set(file, hops);
+    // A shorter arrival re-expands its full symbol set (children may need
+    // the hop improvement); otherwise only the unseen delta propagates.
+    const propagate = shorter ? symbols : (delta ?? symbols);
 
-    let neighbors = graph.reverse.get(file) ?? [];
+    let neighbors = (graph.reverse.get(file) ?? []).filter(
+      // `runtime` edges belong to the isolated runtime-only channel; they
+      // must never participate in dependency traversal (their '*' names
+      // would destroy barrel denoising). `path-literal` edges may only be
+      // traversed once per path (no literal→literal chaining).
+      (edge) => edge.kind !== 'runtime' && (!viaLiteral || edge.kind !== 'path-literal'),
+    );
     let filteredHere = false;
-    if (symbols !== '*') {
-      neighbors = neighbors.filter((edge) => edgeHit(symbols, edge));
+    if (propagate !== '*') {
+      neighbors = neighbors.filter((edge) => edgeHit(propagate, edge));
       filteredHere = true;
     }
     if (neighbors.length > options.fanOutThreshold) {
@@ -496,22 +659,31 @@ export function collectDependents(
 
     for (const edge of neighbors) {
       const nextHops = hops + 1;
-      const known = minHops.get(edge.importer);
-      if (known !== undefined && known <= nextHops) continue;
-      minHops.set(edge.importer, nextHops);
+      const nextSymbols = propagateSymbols(propagate, edge);
+      const nextViaLiteral = viaLiteral || edge.kind === 'path-literal';
+      const child = arrivalDelta(visited, edge.importer, nextHops, nextSymbols);
+      if (!child.shorter && child.delta === null) continue;
       const childFiltered = filtered || filteredHere;
-      hits.set(edge.importer, {
-        file: edge.importer,
-        hops: nextHops,
-        symbolFiltered: childFiltered,
-        origin,
-      });
+      // Changed files are traversal roots, not dependents.
+      if (!changedSet.has(edge.importer)) {
+        const existing = hits.get(edge.importer);
+        if (!existing || nextHops < existing.hops) {
+          hits.set(edge.importer, {
+            file: edge.importer,
+            hops: nextHops,
+            symbolFiltered: childFiltered,
+            origin,
+            viaLiteral: nextViaLiteral,
+          });
+        }
+      }
       queue.push({
         file: edge.importer,
         hops: nextHops,
-        symbols: propagateSymbols(symbols, edge),
+        symbols: nextSymbols,
         filtered: childFiltered,
         origin,
+        viaLiteral: nextViaLiteral,
       });
     }
   }

@@ -1,9 +1,9 @@
 [package]
-name = "vitest-plugin-budget-core"
+name = "fast-test-prune-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Native core for vitest-plugin-budget: impacted-test selection, budget planning, git diff and AST parsing."
+description = "Native core for fast-test-prune: impacted-test selection, budget planning, git diff and AST parsing."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -21,7 +21,7 @@ oxc_ast_visit = "0.162"
 oxc_span = "0.162"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
-# Compact binary graph cache (.vitest-budget/graph.bin).
+# Compact binary graph cache (.fast-test-prune/graph.bin).
 bincode = { version = "2", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
 

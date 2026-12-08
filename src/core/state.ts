@@ -1,5 +1,5 @@
 /**
- * Local state & observability layer (`.vitest-budget/`).
+ * Local state & observability layer (`.fast-test-prune/`).
  *
  * - `durations.json`: EMA-smoothed per-test-file wall times. Cold start
  *   falls back to a static byte-size estimate; after every run the observed

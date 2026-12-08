@@ -1,11 +1,12 @@
 /**
- * Loader for the optional NAPI-RS native core (`crates/budget-core`).
+ * Loader for the optional NAPI-RS native core (`crates/fast-test-prune-core`).
  *
  * The native binding accelerates the hot paths (git diff via gitoxide,
- * selection/budget planning, parallel oxc parsing with a bincode cache). The
- * pure TS core (`src/core/`) stays the reference implementation and runtime
- * fallback: when the platform package is not installed and no local build
- * exists, every native call site must degrade to the TS implementation.
+ * selection/budget planning, parallel oxc parsing with a bincode cache,
+ * capped git co-change edges). The pure TS core (`src/core/`) stays the
+ * reference implementation and runtime fallback: when the platform package is
+ * not installed and no local build exists, every native call site must
+ * degrade to the TS implementation.
  *
  * Set `VITEST_BUDGET_NO_NATIVE=1` to force the TS fallback (debugging,
  * parity checks).
@@ -15,14 +16,14 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { BudgetPlan, Selection } from '../core/types.js';
+import type { BudgetPlan, CoChangeTarget, Selection } from '../core/types.js';
 
 // ── Native boundary shapes (camelCase mirrors of the Rust serde types) ──
 
 export interface NativeReverseEdge {
   importer: string;
   names: '*' | string[];
-  kind: 'import' | 'reexport' | 'reexport-all' | 'dynamic' | 'mock' | 'runtime';
+  kind: 'import' | 'reexport' | 'reexport-all' | 'dynamic' | 'mock' | 'runtime' | 'path-literal';
   reexports?: Record<string, string>;
 }
 
@@ -44,6 +45,8 @@ export interface NativePlanSelectionInput {
   graph: { reverse: Record<string, NativeReverseEdge[]>; files: string[] };
   touchedSymbols: Record<string, string[] | null>;
   extraGraphCandidates: string[];
+  /** Capped git co-change edges: changed file → confidence-ranked targets. */
+  coChange: Record<string, CoChangeTarget[]>;
   projects: { name: string; prefix: string }[];
   ruleDecisions: NativeRuleDecision[];
   collectOptions: {
@@ -56,6 +59,9 @@ export interface NativePlanSelectionInput {
     nameMapping?: boolean;
     dependency?: boolean;
     configRules?: boolean;
+    runtimeOnly?: boolean;
+    pathLiteral?: boolean;
+    coChange?: boolean;
   };
   weights: {
     changedTest?: number;
@@ -65,6 +71,9 @@ export interface NativePlanSelectionInput {
     dependencyBase?: number;
     dependencyHopDecay?: number;
     configRule?: number;
+    runtimeOnly?: number;
+    pathLiteral?: number;
+    coChange?: number;
   };
   fusion: { mode?: string; secondChannelFactor?: number };
 }
@@ -82,6 +91,12 @@ export interface NativePlanWithinBudgetInput {
     perProjectMin?: number;
   };
   projectBuckets: Record<string, string>;
+  /** Single-file wall-clock cap for non-mandatory tests. */
+  wallCapMs?: number;
+  /** Startup overhead for the wall-clock estimate. */
+  startupMs?: number;
+  /** Worker count for the wall-clock estimate. */
+  workers?: number;
 }
 
 export interface NativeDiffOptions {
@@ -105,12 +120,14 @@ export interface NativeParsedImport {
 export interface NativeParsedModule {
   imports: NativeParsedImport[];
   exports: string[];
+  pathLiterals: string[];
 }
 
 export interface NativeParsedFile {
   path: string;
   edges: (NativeParsedImport & { specifier: string })[];
   exports: string[];
+  pathLiterals: string[];
 }
 
 export interface NativeGraphParseOutput {
@@ -119,6 +136,19 @@ export interface NativeGraphParseOutput {
   reparsedFiles: number;
   cacheHits: number;
   cacheSaved: boolean;
+}
+
+export interface NativeCoChangeOptions {
+  windowDays?: number;
+  maxCommits?: number;
+  megaCommitLimit?: number;
+  lambda?: number;
+  topK?: number;
+}
+
+export interface NativeCoChangeOutput {
+  headSha: string;
+  edges: Record<string, CoChangeTarget[]>;
 }
 
 export interface NativeBinding {
@@ -131,6 +161,10 @@ export interface NativeBinding {
     parseableFiles: string[];
     cachePath: string;
   }): NativeGraphParseOutput;
+  computeCoChange(args: {
+    repoRoot: string;
+    options?: NativeCoChangeOptions;
+  }): NativeCoChangeOutput | null;
 }
 
 // ── Loader ────────────────────────────────────────────────────────────
@@ -152,6 +186,7 @@ const BINDING_FUNCTIONS = [
   'getChangedFiles',
   'parseModule',
   'updateGraphCache',
+  'computeCoChange',
 ] as const;
 
 function isNativeBinding(value: unknown): value is NativeBinding {
@@ -166,9 +201,9 @@ const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 function candidates(triple: string): string[] {
   return [
     // Local `napi build` output at the package root (dev / CI).
-    join(packageRoot, `vitest-plugin-budget.${triple}.node`),
+    join(packageRoot, `fast-test-prune.${triple}.node`),
     // Published platform package (optionalDependencies).
-    `vitest-plugin-budget-${triple}`,
+    `fast-test-prune-${triple}`,
   ];
 }
 

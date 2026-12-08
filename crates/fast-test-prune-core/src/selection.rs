@@ -14,7 +14,7 @@ use crate::graph::{
     DEFAULT_FAN_OUT_THRESHOLD, DEFAULT_MAX_HOPS,
 };
 use crate::types::{
-    PlanSelectionInput, RecallReason, RuleAction, SelectedTest, Selection,
+    EdgeKind, PlanSelectionInput, RecallReason, RuleAction, SelectedTest, Selection,
 };
 
 /// Basenames whose name-mapping would recall half the repo.
@@ -33,6 +33,9 @@ struct Weights {
     rule_recall: f64,
     dependency_base: f64,
     dependency_hop_penalty: f64,
+    runtime_only: f64,
+    path_literal: f64,
+    co_change: f64,
 }
 
 const DEFAULT_WEIGHTS: Weights = Weights {
@@ -43,22 +46,27 @@ const DEFAULT_WEIGHTS: Weights = Weights {
     rule_recall: 70.0,
     dependency_base: 100.0,
     dependency_hop_penalty: 20.0,
+    runtime_only: 40.0,
+    path_literal: 40.0,
+    co_change: 60.0,
 };
 
 pub fn is_parseable(path: &str) -> bool {
-    const PARSEABLE_SUFFIXES: [&str; 5] = [".ts", ".tsx", ".js", ".jsx", ".mjs"];
+    const PARSEABLE_SUFFIXES: [&str; 8] = [
+        ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+    ];
     PARSEABLE_SUFFIXES.iter().any(|s| path.ends_with(s))
 }
 
 fn is_dependency_candidate(path: &str) -> bool {
-    const CANDIDATE_SUFFIXES: [&str; 11] = [
-        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".sql", ".json", ".yaml", ".yml", ".proto", ".go",
+    const CANDIDATE_SUFFIXES: [&str; 13] = [
+        ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".sql", ".json", ".yaml",
+        ".yml", ".proto",
     ];
-    CANDIDATE_SUFFIXES.iter().any(|s| path.ends_with(s))
-}
-
-fn is_ts(path: &str) -> bool {
-    path.ends_with(".ts") || path.ends_with(".tsx")
+    CANDIDATE_SUFFIXES
+        .iter()
+        .any(|s| path.ends_with(s))
+        || path.ends_with(".go")
 }
 
 fn basename(path: &str) -> &str {
@@ -67,7 +75,7 @@ fn basename(path: &str) -> &str {
 
 fn stem(path: &str) -> &str {
     let base = basename(path);
-    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs"] {
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mtsx", ".mts", ".ctsx", ".cts", ".mjsx", ".mjs", ".cjsx", ".cjs"] {
         if let Some(stripped) = base.strip_suffix(ext) {
             return stripped;
         }
@@ -128,7 +136,19 @@ fn combine_scores(channel_scores: &HashMap<&'static str, f64>, mode: &str, facto
     match mode {
         "sum" => ranked.iter().sum(),
         "max" => ranked.first().copied().unwrap_or(0.0),
-        _ => ranked.first().copied().unwrap_or(0.0) + factor * ranked.get(1).copied().unwrap_or(0.0),
+        "sublinear" => {
+            ranked.first().copied().unwrap_or(0.0) + factor * ranked.get(1).copied().unwrap_or(0.0)
+        }
+        // noisy-or (default): independent evidence channels combine
+        // probabilistically instead of capping the second channel at a fixed
+        // sublinear bonus — 100 × (1 - ∏(1 - min(0.99, s/100))).
+        _ => {
+            let mut miss = 1.0f64;
+            for score in ranked {
+                miss *= 1.0 - (score / 100.0).min(0.99);
+            }
+            100.0 * (1.0 - miss)
+        }
     }
 }
 
@@ -144,8 +164,12 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         input.channels.name_mapping.unwrap_or(true),
         input.channels.dependency.unwrap_or(true),
         input.channels.config_rules.unwrap_or(true),
+        input.channels.runtime_only.unwrap_or(true),
+        input.channels.path_literal.unwrap_or(true),
+        input.channels.co_change.unwrap_or(true),
     );
-    let (ch_changed_test, ch_name_mapping, ch_dependency, ch_config_rules) = channels;
+    let (ch_changed_test, ch_name_mapping, ch_dependency, ch_config_rules, ch_runtime_only, ch_path_literal, ch_co_change) =
+        channels;
     let weights = Weights {
         changed_test: input.weights.changed_test.unwrap_or(DEFAULT_WEIGHTS.changed_test),
         name_mapping_same_path: input
@@ -169,6 +193,9 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             .weights
             .dependency_hop_decay
             .unwrap_or(DEFAULT_WEIGHTS.dependency_hop_penalty),
+        runtime_only: input.weights.runtime_only.unwrap_or(DEFAULT_WEIGHTS.runtime_only),
+        path_literal: input.weights.path_literal.unwrap_or(DEFAULT_WEIGHTS.path_literal),
+        co_change: input.weights.co_change.unwrap_or(DEFAULT_WEIGHTS.co_change),
     };
     let rule_decisions: HashMap<&str, &crate::types::RuleDecision> = if ch_config_rules {
         input
@@ -203,6 +230,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
 
     // Channel 3 first: declarative rules decide global vs. targeted.
     let mut graph_candidates: Vec<String> = input.extra_graph_candidates.clone();
+    let mut candidate_set: HashSet<String> = graph_candidates.iter().cloned().collect();
     for file in &input.changed_files {
         let file = file.as_str();
         if is_test_file(file) {
@@ -249,7 +277,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             }
         }
         // Channel 1: path/name mapping, weighted by path affinity.
-        if ch_name_mapping && is_ts(file) && !GENERIC_BASENAMES.contains(&stem(file)) {
+        if ch_name_mapping && is_parseable(file) && !GENERIC_BASENAMES.contains(&stem(file)) {
             let name = stem(file);
             let changed_prefix = prefix_of(file);
             let changed_dir = changed_prefix
@@ -277,6 +305,34 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
                             source: file.to_string(),
                         },
                     );
+                    matched_changed.insert(file);
+                }
+            }
+        }
+        // Co-change channel: capped, time-decayed git co-change recall.
+        // Test targets are recalled directly (confidence-scaled); source
+        // targets join the dependency traversal as extra roots.
+        if ch_co_change {
+            if let Some(targets) = input.co_change.get(file) {
+                let mut recalled = false;
+                for target in targets {
+                    if test_set.contains(target.target.as_str()) {
+                        upsert(
+                            &mut tests,
+                            &target.target,
+                            weights.co_change * target.confidence,
+                            false,
+                            RecallReason::CoChange {
+                                source: file.to_string(),
+                            },
+                        );
+                        recalled = true;
+                    } else if candidate_set.insert(target.target.clone()) {
+                        graph_candidates.push(target.target.clone());
+                        recalled = true;
+                    }
+                }
+                if recalled {
                     matched_changed.insert(file);
                 }
             }
@@ -330,21 +386,60 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             if !test_set.contains(hit.file.as_str()) {
                 continue;
             }
-            upsert(
-                &mut tests,
-                &hit.file,
-                weights.dependency_base - weights.dependency_hop_penalty * hit.hops as f64,
-                false,
+            let reason = if hit.via_literal {
+                RecallReason::PathLiteral {
+                    source: hit.origin.clone(),
+                }
+            } else {
                 RecallReason::Dependency {
                     source: hit.origin.clone(),
                     hops: hit.hops,
                     symbol_filtered: hit.symbol_filtered,
-                },
-            );
+                }
+            };
+            let score = if hit.via_literal {
+                weights.path_literal
+            } else {
+                weights.dependency_base - weights.dependency_hop_penalty * hit.hops as f64
+            };
+            if hit.via_literal && !ch_path_literal {
+                continue;
+            }
+            upsert(&mut tests, &hit.file, score, false, reason);
         }
         for file in &graph_candidates {
             if input.graph.reverse.get(file).map_or(0, Vec::len) > 0 {
                 matched_changed.insert(file);
+            }
+        }
+    }
+
+    // Isolated runtime-only channel: runtime edges (importDurations write-
+    // back) are never traversed by the dependency channel — a changed target
+    // recalls its runtime observers directly at a low weight.
+    if ch_runtime_only {
+        for file in &graph_candidates {
+            let file = file.as_str();
+            if changed_has_runtime_observers(input, file) {
+                for edge in input.graph.reverse.get(file).unwrap_or(&Vec::new()) {
+                    if edge.kind != EdgeKind::Runtime {
+                        continue;
+                    }
+                    let importer = edge.importer.as_str();
+                    if !test_set.contains(importer) {
+                        continue;
+                    }
+                    upsert(
+                        &mut tests,
+                        importer,
+                        weights.runtime_only,
+                        false,
+                        RecallReason::RuntimeOnly {
+                            source: file.to_string(),
+                        },
+                    );
+                    matched_changed.insert(file);
+                }
             }
         }
     }
@@ -374,7 +469,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         }
     }
 
-    let fusion_mode = input.fusion.mode.as_deref().unwrap_or("sublinear");
+    let fusion_mode = input.fusion.mode.as_deref().unwrap_or("noisy-or");
     let fusion_factor = input
         .fusion
         .second_channel_factor
@@ -403,12 +498,20 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
     }
 }
 
+fn changed_has_runtime_observers(input: &PlanSelectionInput, file: &str) -> bool {
+    input
+        .graph
+        .reverse
+        .get(file)
+        .is_some_and(|edges| edges.iter().any(|e| e.kind == EdgeKind::Runtime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{
-        ChannelsInput, EdgeKind, FusionInput, GraphInput, Names, PlanSelectionInput, ProjectInfo,
-        ReverseEdge, RuleDecision, WeightsInput,
+        ChannelsInput, CoChangeTarget, EdgeKind, FusionInput, GraphInput, Names, PlanSelectionInput,
+        ProjectInfo, ReverseEdge, RuleDecision, WeightsInput,
     };
 
     const ALL_TESTS: [&str; 5] = [
@@ -449,19 +552,23 @@ mod tests {
         selection.tests.iter().find(|t| t.file == file).map(|t| t.score)
     }
 
+    fn assert_score_close(actual: Option<f64>, expected: f64) {
+        let Some(actual) = actual else {
+            panic!("expected score {expected}, got None");
+        };
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "score {actual} deviates from {expected}"
+        );
+    }
+
     #[test]
     fn path_affinity_tiers() {
         let selection = select_impacted_tests(&base_input(&["packages/foo/src/bar.ts"]));
-        assert_eq!(score_of(&selection, "packages/foo/test/bar.test.ts"), Some(85.0));
-        assert_eq!(
-            score_of(&selection, "packages/foo/test/nested/bar.test.ts"),
-            Some(70.0)
-        );
-        assert_eq!(
-            score_of(&selection, "packages/other/test/bar.test.ts"),
-            Some(25.0)
-        );
-        assert_eq!(score_of(&selection, "apps/web/test/bar.test.ts"), Some(25.0));
+        assert_score_close(score_of(&selection, "packages/foo/test/bar.test.ts"), 85.0);
+        assert_score_close(score_of(&selection, "packages/foo/test/nested/bar.test.ts"), 70.0);
+        assert_score_close(score_of(&selection, "packages/other/test/bar.test.ts"), 25.0);
+        assert_score_close(score_of(&selection, "apps/web/test/bar.test.ts"), 25.0);
         assert_eq!(score_of(&selection, "packages/foo/test/baz.test.ts"), None);
     }
 
@@ -506,8 +613,9 @@ mod tests {
         let selection = select_impacted_tests(&input);
         assert_eq!(selection.tests.len(), 1);
         let test = &selection.tests[0];
-        // dependency hop1 = 80; name-mapping cross = 25; fused = 80 + 0.25×25.
-        assert_eq!(test.score, 80.0 + 0.25 * 25.0);
+        // dependency hop1 = 80; name-mapping cross = 25;
+        // noisy-or: 100 × (1 - (1-0.8)(1-0.25)) = 85.
+        assert_score_close(Some(test.score), 85.0);
         let mut kinds: Vec<&str> = test.reasons.iter().map(|r| r.channel()).collect();
         kinds.sort();
         assert_eq!(kinds, vec!["dependency", "name-mapping"]);
@@ -562,6 +670,113 @@ mod tests {
     }
 
     #[test]
+    fn runtime_edges_recall_via_isolated_channel_and_keep_barrel_denoise() {
+        // A runtime write-back edge (importDurations closure) on the barrel
+        // must not flood unrelated tests into the dependency channel; it
+        // only fires when the runtime *target* itself changed.
+        let graph = GraphInput {
+            reverse: HashMap::from([
+                (
+                    "src/leaf.ts".to_string(),
+                    vec![ReverseEdge {
+                        importer: "src/barrel.ts".to_string(),
+                        names: Names::Star,
+                        kind: EdgeKind::ReexportAll,
+                        reexports: None,
+                    }],
+                ),
+                (
+                    "src/barrel.ts".to_string(),
+                    vec![
+                        ReverseEdge {
+                            importer: "test/foo.test.ts".to_string(),
+                            names: Names::List(vec!["Foo".into()]),
+                            kind: EdgeKind::Import,
+                            reexports: None,
+                        },
+                        ReverseEdge {
+                            importer: "test/bar.test.ts".to_string(),
+                            names: Names::List(vec!["Bar".into()]),
+                            kind: EdgeKind::Import,
+                            reexports: None,
+                        },
+                        ReverseEdge {
+                            importer: "test/unrelated.test.ts".to_string(),
+                            names: Names::Star,
+                            kind: EdgeKind::Runtime,
+                            reexports: None,
+                        },
+                    ],
+                ),
+            ]),
+            files: vec![],
+        };
+        let input = PlanSelectionInput {
+            changed_files: vec!["src/leaf.ts".to_string()],
+            all_test_files: vec![
+                "test/foo.test.ts".to_string(),
+                "test/bar.test.ts".to_string(),
+                "test/unrelated.test.ts".to_string(),
+            ],
+            graph: graph.clone(),
+            touched_symbols: HashMap::from([(
+                "src/leaf.ts".to_string(),
+                Some(vec!["Foo".to_string()].into_iter().collect()),
+            )]),
+            ..Default::default()
+        };
+        let selection = select_impacted_tests(&input);
+        let files: Vec<&str> = selection.tests.iter().map(|t| t.file.as_str()).collect();
+        assert!(files.contains(&"test/foo.test.ts"));
+        assert!(!files.contains(&"test/bar.test.ts"));
+        assert!(!files.contains(&"test/unrelated.test.ts"));
+
+        // When the runtime target itself changes, its observer is recalled
+        // at the isolated low weight.
+        let runtime_input = PlanSelectionInput {
+            changed_files: vec!["src/barrel.ts".to_string()],
+            all_test_files: vec![
+                "test/foo.test.ts".to_string(),
+                "test/bar.test.ts".to_string(),
+                "test/unrelated.test.ts".to_string(),
+            ],
+            graph,
+            touched_symbols: HashMap::from([(
+                "src/barrel.ts".to_string(),
+                Some(vec!["Foo".to_string()].into_iter().collect()),
+            )]),
+            ..Default::default()
+        };
+        let selection = select_impacted_tests(&runtime_input);
+        let by_file: HashMap<&str, f64> = selection
+            .tests
+            .iter()
+            .map(|t| (t.file.as_str(), t.score))
+            .collect();
+        assert_eq!(by_file.get("test/unrelated.test.ts"), Some(&40.0));
+    }
+
+    #[test]
+    fn co_change_recalls_test_targets_and_boosts_source_candidates() {
+        let mut input = base_input(&["packages/foo/src/util.ts"]);
+        input.co_change = HashMap::from([(
+            "packages/foo/src/util.ts".to_string(),
+            vec![
+                CoChangeTarget {
+                    target: "packages/foo/test/baz.test.ts".to_string(),
+                    confidence: 0.8,
+                },
+                CoChangeTarget {
+                    target: "packages/foo/src/other.ts".to_string(),
+                    confidence: 0.5,
+                },
+            ],
+        )]);
+        let selection = select_impacted_tests(&input);
+        assert_score_close(score_of(&selection, "packages/foo/test/baz.test.ts"), 60.0 * 0.8);
+    }
+
+    #[test]
     fn channels_disable_recall_paths() {
         let mut input = base_input(&["packages/foo/src/bar.ts"]);
         input.channels = ChannelsInput {
@@ -600,11 +815,8 @@ mod tests {
             ..Default::default()
         };
         let selection = select_impacted_tests(&input);
-        assert_eq!(score_of(&selection, "packages/foo/test/bar.test.ts"), Some(55.0));
-        assert_eq!(
-            score_of(&selection, "packages/other/test/bar.test.ts"),
-            Some(5.0)
-        );
+        assert_score_close(score_of(&selection, "packages/foo/test/bar.test.ts"), 55.0);
+        assert_score_close(score_of(&selection, "packages/other/test/bar.test.ts"), 5.0);
     }
 
     #[test]
@@ -630,8 +842,18 @@ mod tests {
             ..Default::default()
         };
         // dependency hop1 = 80, name-mapping cross = 25.
+        // Default noisy-or: 100 × (1 - 0.2 × 0.75) = 85.
+        assert_score_close(
+            Some(select_impacted_tests(&make(FusionInput::default())).tests[0].score),
+            85.0
+        );
         assert_eq!(
-            select_impacted_tests(&make(FusionInput::default())).tests[0].score,
+            select_impacted_tests(&make(FusionInput {
+                mode: Some("sublinear".into()),
+                ..Default::default()
+            }))
+            .tests[0]
+                .score,
             80.0 + 0.25 * 25.0
         );
         assert_eq!(
@@ -654,8 +876,8 @@ mod tests {
         );
         assert_eq!(
             select_impacted_tests(&make(FusionInput {
+                mode: Some("sublinear".into()),
                 second_channel_factor: Some(0.5),
-                ..Default::default()
             }))
             .tests[0]
                 .score,

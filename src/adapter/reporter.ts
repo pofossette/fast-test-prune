@@ -2,19 +2,23 @@
  * BudgetReporter: runtime capture and reconciliation.
  *
  * - Collects real per-file test durations from the in-memory test modules
- *   and merges them into `.vitest-budget/durations.json` (EMA).
+ *   and merges them into `.fast-test-prune/durations.json` (EMA).
  * - Reads Vitest's `importDurations` module-load observations and merges
- *   runtime edges into `.vitest-budget/graph.json`, covering dynamic
+ *   runtime edges into `.fast-test-prune/graph.json`, covering dynamic
  *   `import()` / `vi.importActual` chains that static analysis cannot see.
+ *   importDurations is the transitive module-load closure, so targets already
+ *   reachable statically are filtered out and the rest land in the isolated
+ *   low-weight `runtime` channel (never as '*' dependency edges).
  * - In Shadow Mode (`VITEST_BUDGET_SHADOW=1`), reconciles the actual failed
  *   test files against the budgeted `run` set and reports the Shadow Recall.
- * - Appends one decision record per run to `.vitest-budget/stats.jsonl`.
+ * - Appends one decision record per run to `.fast-test-prune/stats.jsonl`.
  */
 
 import { join } from 'node:path';
 import type { Reporter, TestModule, Vitest } from 'vitest/node';
 
 import { isTestFile } from '../core/diff.js';
+import { staticReachableFrom } from '../core/graph.js';
 import { appendStats, reconcileShadow, type StatsRecord } from '../core/state.js';
 import { type BudgetSession, getSession, type PlannedSession } from './session.js';
 
@@ -120,9 +124,17 @@ export class BudgetReporter implements Reporter {
     session.writeDurations(planned, observed);
 
     // 2. Runtime edge merge (dynamic import / importActual blind spots).
+    // importDurations is the transitive module-load closure: targets already
+    // reachable from the test in the static AST graph must NOT become runtime
+    // edges — the static path already covers them, and keeping the runtime
+    // channel to genuinely unobservable targets preserves barrel symbol
+    // denoising across full runs.
     const edges: { importer: string; target: string }[] = [];
     for (const [importer, targets] of this.runtimeEdges) {
-      for (const target of targets) edges.push({ importer, target });
+      const staticReachable = staticReachableFrom(planned.graphCache, importer);
+      for (const target of targets) {
+        if (!staticReachable.has(target)) edges.push({ importer, target });
+      }
     }
     const addedEdges = session.writeGraphEdges(planned, edges);
 
@@ -157,7 +169,7 @@ export class BudgetReporter implements Reporter {
       changedCount: selection?.changedFiles.length ?? 0,
       selectedCount: plan?.run.length ?? 0,
       prunedCount: plan?.pruned.length ?? 0,
-      estimatedWallMs: plan?.estimatedTotalMs ?? 0,
+      estimatedWallMs: plan?.estimatedWallMs ?? plan?.estimatedTotalMs ?? 0,
       timeToFirstFailureMs,
     };
 
@@ -181,31 +193,31 @@ export class BudgetReporter implements Reporter {
         ? 'n/a (0 failures)'
         : `${(record.shadowRecall * 100).toFixed(1)}%`;
     console.log(
-      `[vitest-budget:shadow] budget=${(record.budgetMs / 1000).toFixed(1)}s ` +
+      `[fast-test-prune:shadow] budget=${(record.budgetMs / 1000).toFixed(1)}s ` +
         `select=${record.selectionDurationMs}ms selected=${record.selectedCount} ` +
         `pruned=${record.prunedCount} failed=${record.totalFailed ?? 0} ` +
         `caught=${record.caught?.length ?? 0} recall=${recallStr}`,
     );
     if (record.missedPruned && record.missedPruned.length > 0) {
       console.log(
-        `[vitest-budget:shadow] missed (pruned by budget): ${record.missedPruned.join(', ')}`,
+        `[fast-test-prune:shadow] missed (pruned by budget): ${record.missedPruned.join(', ')}`,
       );
     }
     if (record.missedUnrecalled && record.missedUnrecalled.length > 0) {
       console.log(
-        `[vitest-budget:shadow] missed (not recalled): ${record.missedUnrecalled.join(', ')}`,
+        `[fast-test-prune:shadow] missed (not recalled): ${record.missedUnrecalled.join(', ')}`,
       );
     }
   }
 
   private printRunSummary(planned: PlannedSession, record: StatsRecord): void {
     console.log(
-      `[vitest-budget] mode=${record.mode} selected=${record.selectedCount} ` +
+      `[fast-test-prune] mode=${record.mode} selected=${record.selectedCount} ` +
         `pruned=${record.prunedCount} select=${record.selectionDurationMs}ms ` +
         `tff=${record.timeToFirstFailureMs ?? 'n/a'}ms`,
     );
     for (const hint of planned.selection?.hints ?? []) {
-      console.log(`[vitest-budget] hint: ${hint}`);
+      console.log(`[fast-test-prune] hint: ${hint}`);
     }
   }
 }

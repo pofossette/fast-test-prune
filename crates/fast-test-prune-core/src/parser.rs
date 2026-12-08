@@ -121,12 +121,33 @@ fn collect_declaration_names(declaration: &Declaration, out: &mut BTreeSet<Strin
     }
 }
 
-/// Whole-AST walk for dynamic `import()` and `vi.mock()`/`vi.importActual()`.
+/// Whole-AST walk for dynamic `import()` and `vi.mock()`/`vi.importActual()`,
+/// also collecting path-like string literals (weak `path-literal` edges).
 struct DynamicImportVisitor<'a> {
     imports: &'a mut Vec<ParsedImportOutput>,
+    literals: &'a mut BTreeSet<String>,
+}
+
+/// A string literal that looks like a relative or package path (weak-edge
+/// candidate). Import specifiers are filtered out by the caller.
+fn is_path_literal(value: &str) -> bool {
+    if value.len() < 3 || value.len() > 200 {
+        return false;
+    }
+    if value.contains("://") || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    value.starts_with("./") || value.starts_with("../") || value.contains('/')
 }
 
 impl<'a> Visit<'a> for DynamicImportVisitor<'_> {
+    fn visit_string_literal(&mut self, lit: &StringLiteral<'a>) {
+        let value = string_literal_value(lit);
+        if is_path_literal(&value) {
+            self.literals.insert(value);
+        }
+    }
+
     fn visit_import_expression(&mut self, expr: &ImportExpression<'a>) {
         if let Expression::StringLiteral(lit) = &expr.source {
             self.imports.push(ParsedImportOutput {
@@ -255,14 +276,25 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
         }
     }
 
+    let mut visitor_literals: BTreeSet<String> = BTreeSet::new();
     let mut visitor = DynamicImportVisitor {
         imports: &mut imports,
+        literals: &mut visitor_literals,
     };
     visitor.visit_program(&program);
+
+    // Path literals exclude the module specifiers themselves (those are
+    // already static/dynamic/mock edges).
+    let specifiers: BTreeSet<&str> = imports.iter().map(|i| i.specifier.as_str()).collect();
+    let path_literals: Vec<String> = visitor_literals
+        .into_iter()
+        .filter(|literal| !specifiers.contains(literal.as_str()))
+        .collect();
 
     ParsedModuleOutput {
         imports,
         exports: exports.into_iter().collect(),
+        path_literals,
     }
 }
 

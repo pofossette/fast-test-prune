@@ -4,7 +4,7 @@
  *
  * Verifies:
  * - budget mode prunes the run down to the impacted test file;
- * - `.vitest-budget/` state (durations + stats) is written by the reporter;
+ * - `.fast-test-prune/` state (durations + stats) is written by the reporter;
  * - shadow mode runs everything while computing the budgeted set.
  */
 
@@ -70,7 +70,7 @@ function runVitest(env: Record<string, string>): {
 }
 
 beforeAll(() => {
-  fixture = mkdtempSync(join(tmpdir(), 'vitest-budget-e2e-'));
+  fixture = mkdtempSync(join(tmpdir(), 'fast-test-prune-e2e-'));
   // Give the fixture its own node_modules link so `vitest/config` imports in
   // the config file resolve.
   mkdirSync(join(fixture, 'node_modules'), { recursive: true });
@@ -90,7 +90,9 @@ beforeAll(() => {
 import { vitestBudget } from ${JSON.stringify(join(REPO_ROOT, 'src', 'index.ts'))};
 
 export default defineConfig({
-  plugins: [vitestBudget({ workers: 1 })],
+  // These tests assert exact run sets; pin the co-change channel off (the
+  // single init commit would otherwise recall every co-committed file).
+  plugins: [vitestBudget({ workers: 1, coChange: { enabled: false } })],
 });
 `,
   );
@@ -130,14 +132,14 @@ describe('e2e: real vitest run with the plugin', () => {
     expect(out).not.toContain('bar.test.ts');
 
     // Reporter state write-back.
-    const durationsPath = join(fixture, '.vitest-budget', 'durations.json');
+    const durationsPath = join(fixture, '.fast-test-prune', 'durations.json');
     expect(existsSync(durationsPath)).toBe(true);
     const durations = JSON.parse(readFileSync(durationsPath, 'utf8')) as {
       durations: Record<string, number>;
     };
     expect(durations.durations['test/foo.test.ts']).toBeGreaterThan(0);
 
-    const statsPath = join(fixture, '.vitest-budget', 'stats.jsonl');
+    const statsPath = join(fixture, '.fast-test-prune', 'stats.jsonl');
     const records = readFileSync(statsPath, 'utf8')
       .trim()
       .split('\n')
@@ -147,7 +149,7 @@ describe('e2e: real vitest run with the plugin', () => {
     expect(record.selectedCount).toBeGreaterThanOrEqual(1);
 
     // graph.json cache exists after the run.
-    expect(existsSync(join(fixture, '.vitest-budget', 'graph.json'))).toBe(true);
+    expect(existsSync(join(fixture, '.fast-test-prune', 'graph.json'))).toBe(true);
   });
 
   it('shadow mode runs everything while reconciling the budgeted set', () => {
@@ -159,10 +161,10 @@ describe('e2e: real vitest run with the plugin', () => {
     expect(out).toMatch(/Test Files\s+.*\(2\)/);
     expect(out).toContain('foo.test.ts');
     expect(out).toContain('bar.test.ts');
-    expect(out).toContain('[vitest-budget:shadow]');
+    expect(out).toContain('[fast-test-prune:shadow]');
     expect(out).toContain('recall=100.0%');
 
-    const statsPath = join(fixture, '.vitest-budget', 'stats.jsonl');
+    const statsPath = join(fixture, '.fast-test-prune', 'stats.jsonl');
     const records = readFileSync(statsPath, 'utf8')
       .trim()
       .split('\n')

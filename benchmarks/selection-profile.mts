@@ -1,5 +1,5 @@
 /**
- * Warm-cache selection profiler for vitest-plugin-budget.
+ * Warm-cache selection profiler for fast-test-prune.
  *
  * Usage (run with a TS runner from the *target* repo so its vitest.config.ts
  * dependencies resolve):
@@ -8,11 +8,11 @@
  *
  * Example:
  *   cd ../TrapMap-for-vibing && \
- *     pnpm exec tsx ../vitest-plugin-budget/benchmarks/selection-profile.mts \
+ *     pnpm exec tsx ../fast-test-prune/benchmarks/selection-profile.mts \
  *       c6d48558~1 c6d48558 10
  *
  * Mirrors BudgetSession.plan() phase-for-phase against the target repo's real
- * vitest.config.ts project layout and .vitest-budget state, and prints a
+ * vitest.config.ts project layout and .fast-test-prune state, and prints a
  * per-phase timing breakdown (min/median/max over N iterations). Read-only:
  * nothing is written to the target repo.
  */
@@ -97,7 +97,7 @@ async function main(): Promise<void> {
       .filter((c) => c.rootPrefix !== '')
       .map((c) => ({ name: c.name, prefix: c.rootPrefix }));
 
-    const stateDirAbs = join(repoRoot, '.vitest-budget');
+    const stateDirAbs = join(repoRoot, '.fast-test-prune');
     const durationStore = await time('loadDurations', () =>
       loadDurations(join(stateDirAbs, 'durations.json')),
     );

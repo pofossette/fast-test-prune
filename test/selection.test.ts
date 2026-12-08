@@ -69,36 +69,173 @@ describe('selectImpactedTests: path-affinity tiers', () => {
 });
 
 describe('selectImpactedTests: fusion scoring', () => {
-  it('adds 0.25 × second channel score for cross-channel hits', () => {
-    // A dependency hit (100 at hop... dependencyBase - hopPenalty×hops) plus a
-    // name-mapping hit (25 cross-project) fuses to 100 + 0.25×25.
-    const graph: ImportGraph = {
-      reverse: new Map([
+  const widgetGraph: ImportGraph = {
+    reverse: new Map([
+      [
+        'packages/foo/src/widget.ts',
         [
-          'packages/foo/src/widget.ts',
+          {
+            importer: 'apps/web/test/widget.test.ts',
+            names: ['widget'],
+            kind: 'import',
+          },
+        ],
+      ],
+    ]),
+    files: new Set(),
+  };
+  const widgetInput = {
+    changedFiles: ['packages/foo/src/widget.ts'],
+    allTestFiles: ['apps/web/test/widget.test.ts'],
+    graph: widgetGraph,
+    projects: PROJECTS,
+    touchedSymbols: new Map<string, Set<string> | null>(),
+  };
+
+  it('default noisy-or fuses cross-channel hits probabilistically', () => {
+    // A dependency hit plus a name-mapping hit fuse to
+    // 100 × (1 - (1-0.8)(1-0.25)) = 85 (dependency hop1 = 80, cross = 25).
+    const selection = selectImpactedTests(widgetInput);
+    expect(selection.tests).toHaveLength(1);
+    const test = selection.tests[0]!;
+    expect(test.score).toBeCloseTo(85, 6);
+    expect(test.reasons.map((r) => r.kind).sort()).toEqual(['dependency', 'name-mapping']);
+  });
+
+  it('sublinear mode keeps the 0.25 × second-channel bonus', () => {
+    const selection = selectImpactedTests({ ...widgetInput, fusion: { mode: 'sublinear' } });
+    expect(selection.tests[0]?.score).toBe(80 + 0.25 * 25);
+  });
+});
+
+describe('selectImpactedTests: runtime-only channel', () => {
+  // A runtime write-back edge (importDurations closure) on the barrel must
+  // not flood unrelated tests into the dependency channel; it only fires
+  // when the runtime *target* itself changed.
+  const barrelGraph: ImportGraph = {
+    reverse: new Map([
+      ['src/leaf.ts', [{ importer: 'src/barrel.ts', names: '*', kind: 'reexport-all' }]],
+      [
+        'src/barrel.ts',
+        [
+          { importer: 'test/foo.test.ts', names: ['Foo'], kind: 'import' },
+          { importer: 'test/bar.test.ts', names: ['Bar'], kind: 'import' },
+          { importer: 'test/unrelated.test.ts', names: '*', kind: 'runtime' },
+        ],
+      ],
+    ]),
+    files: new Set(),
+  };
+  const barrelTests = ['test/foo.test.ts', 'test/bar.test.ts', 'test/unrelated.test.ts'];
+
+  it('keeps barrel symbol denoising after a runtime write-back', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['src/leaf.ts'],
+      allTestFiles: barrelTests,
+      graph: barrelGraph,
+      touchedSymbols: new Map([['src/leaf.ts', new Set(['Foo'])]]),
+    });
+    const files = selection.tests.map((t) => t.file);
+    expect(files).toContain('test/foo.test.ts');
+    expect(files).not.toContain('test/bar.test.ts');
+    expect(files).not.toContain('test/unrelated.test.ts');
+  });
+
+  it('recalls runtime observers at the isolated low weight when the target changed', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['src/barrel.ts'],
+      allTestFiles: barrelTests,
+      graph: barrelGraph,
+      touchedSymbols: new Map([['src/barrel.ts', new Set(['Foo'])]]),
+    });
+    const byFile = new Map(selection.tests.map((t) => [t.file, t]));
+    expect(byFile.get('test/unrelated.test.ts')?.score).toBeCloseTo(40, 6);
+    expect(byFile.get('test/unrelated.test.ts')?.reasons[0]?.kind).toBe('runtime-only');
+    expect(byFile.get('test/bar.test.ts')).toBeUndefined();
+  });
+
+  it('channels.runtimeOnly: false disables the isolated channel', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['src/barrel.ts'],
+      allTestFiles: barrelTests,
+      graph: barrelGraph,
+      touchedSymbols: new Map([['src/barrel.ts', new Set(['Foo'])]]),
+      channels: { runtimeOnly: false },
+    });
+    expect(selection.tests.map((t) => t.file)).not.toContain('test/unrelated.test.ts');
+  });
+});
+
+describe('selectImpactedTests: co-change & path-literal channels', () => {
+  it('co-change recalls test targets confidence-scaled and boosts source candidates', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['packages/foo/src/util.ts'],
+      allTestFiles: ALL_TESTS,
+      graph: emptyGraph(),
+      projects: PROJECTS,
+      coChange: new Map([
+        [
+          'packages/foo/src/util.ts',
           [
-            {
-              importer: 'apps/web/test/widget.test.ts',
-              names: ['widget'],
-              kind: 'import',
-            },
+            { target: 'packages/foo/test/baz.test.ts', confidence: 0.8 },
+            { target: 'packages/foo/src/other.ts', confidence: 0.5 },
           ],
         ],
+      ]),
+    });
+    const byFile = new Map(selection.tests.map((t) => [t.file, t]));
+    expect(byFile.get('packages/foo/test/baz.test.ts')?.score).toBeCloseTo(60 * 0.8, 6);
+    expect(byFile.get('packages/foo/test/baz.test.ts')?.reasons[0]).toEqual({
+      kind: 'co-change',
+      source: 'packages/foo/src/util.ts',
+    });
+  });
+
+  it('channels.coChange: false disables co-change recall', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['packages/foo/src/util.ts'],
+      allTestFiles: ALL_TESTS,
+      graph: emptyGraph(),
+      projects: PROJECTS,
+      channels: { coChange: false },
+      coChange: new Map([
+        [
+          'packages/foo/src/util.ts',
+          [{ target: 'packages/foo/test/baz.test.ts', confidence: 0.8 }],
+        ],
+      ]),
+    });
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('path-literal hits score on their own channel', () => {
+    const graph: ImportGraph = {
+      reverse: new Map([
+        ['src/deep/util.ts', [{ importer: 'test/it.test.ts', names: '*', kind: 'path-literal' }]],
       ]),
       files: new Set(),
     };
     const selection = selectImpactedTests({
-      changedFiles: ['packages/foo/src/widget.ts'],
-      allTestFiles: ['apps/web/test/widget.test.ts'],
+      changedFiles: ['src/deep/util.ts'],
+      allTestFiles: ['test/it.test.ts'],
       graph,
-      projects: PROJECTS,
       touchedSymbols: new Map(),
     });
     expect(selection.tests).toHaveLength(1);
-    const test = selection.tests[0]!;
-    // dependency hop1 = 80; name-mapping cross = 25; fused = 80 + 0.25×25.
-    expect(test.score).toBe(80 + 0.25 * 25);
-    expect(test.reasons.map((r) => r.kind).sort()).toEqual(['dependency', 'name-mapping']);
+    expect(selection.tests[0]?.score).toBeCloseTo(40, 6);
+    expect(selection.tests[0]?.reasons[0]).toEqual({
+      kind: 'path-literal',
+      source: 'src/deep/util.ts',
+    });
+
+    const disabled = selectImpactedTests({
+      changedFiles: ['src/deep/util.ts'],
+      allTestFiles: ['test/it.test.ts'],
+      graph,
+      touchedSymbols: new Map(),
+      channels: { pathLiteral: false },
+    });
+    expect(disabled.tests).toHaveLength(0);
   });
 });
 
@@ -284,12 +421,68 @@ describe('planWithinBudget: risk density ordering & pruning', () => {
       'packages/a/y.test.ts': 600,
       'packages/b/z.test.ts': 600,
     };
-    const plan = planWithinBudget(crossProject, (f) => cost[f]!, 650, {
+    const plan = planWithinBudget(crossProject, (f) => cost[f]!, 1250, {
       pruning: { perProjectMin: 1 },
     });
     const files = plan.run.map((t) => t.file);
-    // Without the reserve, x (600) fills the 650 budget and z never runs.
+    // Without the reserve, x (600) + y (600) fill the 1250 budget and z never runs.
     expect(files).toContain('packages/b/z.test.ts');
+  });
+
+  it('perProjectMin counts mandatory tests toward the quota and respects the budget', () => {
+    const crossProject = {
+      ...selection,
+      tests: [
+        { file: 'packages/a/must.test.ts', score: 10, mandatory: true, reasons: [] },
+        { file: 'packages/a/x.test.ts', score: 90, mandatory: false, reasons: [] },
+        { file: 'packages/b/z.test.ts', score: 80, mandatory: false, reasons: [] },
+      ],
+    };
+    const cost: Record<string, number> = {
+      'packages/a/must.test.ts': 500,
+      'packages/a/x.test.ts': 600,
+      'packages/b/z.test.ts': 600,
+    };
+    // must(500) + z(600) fits 1150; x(600) would break the budget.
+    const plan = planWithinBudget(crossProject, (f) => cost[f]!, 1150, {
+      pruning: { perProjectMin: 1 },
+    });
+    const files = plan.run.map((t) => t.file);
+    // The mandatory test already fills packages/a's quota → x is not
+    // reserved; z wins packages/b's slot within budget.
+    expect(files).toContain('packages/a/must.test.ts');
+    expect(files).toContain('packages/b/z.test.ts');
+    expect(files).not.toContain('packages/a/x.test.ts');
+  });
+
+  it('wallCapMs prunes single files that can never fit', () => {
+    // slow.test.ts (9000ms) alone exceeds the 8000ms wall cap: one file
+    // cannot be split across workers, so it is pruned up front even with a
+    // huge summed budget.
+    const plan = planWithinBudget(
+      { ...selection, tests: selection.tests.filter((t) => !t.mandatory) },
+      (f) => estimates[f]!,
+      100_000,
+      { wallCapMs: 8000 },
+    );
+    const files = plan.run.map((t) => t.file);
+    expect(files).toContain('fast.test.ts');
+    expect(files).toContain('mid.test.ts');
+    expect(files).not.toContain('slow.test.ts');
+  });
+
+  it('wallCapMs does not touch mandatory tests', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, { wallCapMs: 1000 });
+    expect(plan.run.map((t) => t.file)).toContain('must.test.ts');
+  });
+
+  it('estimatedWallMs uses startup overhead and worker parallelism', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
+      parallelism: { startupMs: 2000, workers: 4 },
+    });
+    // run: must(5000) + slow(9000) + fast(100) + mid(300) = 14400;
+    // wall = 2000 + max(9000, 14400/4=3600) = 11000.
+    expect(plan.estimatedWallMs).toBe(11_000);
   });
 
   it('ranking strategies change the budget-claim order', () => {
@@ -371,11 +564,11 @@ describe('selectImpactedTests: configurable channels, weights, fusion', () => {
       weights: { nameMappingSameDir: 55, nameMappingCrossPkg: 5 },
     });
     const byFile = new Map(selection.tests.map((t) => [t.file, t]));
-    expect(byFile.get('packages/foo/test/bar.test.ts')?.score).toBe(55);
-    expect(byFile.get('packages/other/test/bar.test.ts')?.score).toBe(5);
+    expect(byFile.get('packages/foo/test/bar.test.ts')?.score).toBeCloseTo(55, 6);
+    expect(byFile.get('packages/other/test/bar.test.ts')?.score).toBeCloseTo(5, 6);
   });
 
-  it('fusion modes: sum adds channels, max keeps only the top', () => {
+  it('fusion modes: noisy-or default, sum adds channels, max keeps only the top', () => {
     const graph: ImportGraph = {
       reverse: new Map([
         [
@@ -390,14 +583,19 @@ describe('selectImpactedTests: configurable channels, weights, fusion', () => {
       allTestFiles: ['apps/web/test/widget.test.ts'],
       graph,
       projects: PROJECTS,
-      touchedSymbols: new Map(),
+      touchedSymbols: new Map<string, Set<string> | null>(),
     };
     // dependency hop1 = 80, name-mapping cross = 25.
-    expect(selectImpactedTests(base).tests[0]?.score).toBe(80 + 0.25 * 25);
+    // Default noisy-or: 100 × (1 - 0.2 × 0.75) = 85.
+    expect(selectImpactedTests(base).tests[0]?.score).toBeCloseTo(85, 6);
     expect(selectImpactedTests({ ...base, fusion: { mode: 'sum' } }).tests[0]?.score).toBe(105);
     expect(selectImpactedTests({ ...base, fusion: { mode: 'max' } }).tests[0]?.score).toBe(80);
+    expect(selectImpactedTests({ ...base, fusion: { mode: 'sublinear' } }).tests[0]?.score).toBe(
+      80 + 0.25 * 25,
+    );
     expect(
-      selectImpactedTests({ ...base, fusion: { secondChannelFactor: 0.5 } }).tests[0]?.score,
+      selectImpactedTests({ ...base, fusion: { mode: 'sublinear', secondChannelFactor: 0.5 } })
+        .tests[0]?.score,
     ).toBe(80 + 0.5 * 25);
   });
 });

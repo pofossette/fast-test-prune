@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use vitest_plugin_budget_core::diff::get_changed_files;
+use fast_test_prune_core::diff::get_changed_files;
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -38,7 +38,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let repo = std::env::temp_dir().join(format!(
-        "budget-core-diff-test-{}-{}",
+        "fast-test-prune-core-diff-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -129,7 +129,7 @@ fn range_diff_uses_merge_base_and_tracks_renames() {
 
 #[test]
 fn missing_repo_fails_open() {
-    let dir = std::env::temp_dir().join(format!("budget-core-norepo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fast-test-prune-core-norepo-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     assert!(get_changed_files(dir.to_str().unwrap(), false, None, None).is_none());
     fs::remove_dir_all(&dir).ok();
