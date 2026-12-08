@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 .fast-test-prune/
+.worktree/
 .DS_Store
 *.tsbuildinfo
 

@@ -20,14 +20,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-latest (arm64) builds the aarch64 target natively and
-          # cross-builds x86_64 via `rustup target add` (macos-13/14 hosted
-          # runners are retired on this pool — jobs queue indefinitely).
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          # macos-latest (arm64) builds both aarch64 natively and x86_64 via
+          # cross-compilation in a single job so we only acquire 1 macOS runner
+          # (requesting 2 concurrent macos-latest runners hits pool capacity
+          # limits and times out after 15m).
+          - { name: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin", os: macos-latest }
+          - { name: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - {
+              name: aarch64-unknown-linux-gnu,
+              targets: aarch64-unknown-linux-gnu,
+              os: ubuntu-24.04-arm,
+            }
+          - { name: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,17 +47,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Add Rust target (${{ matrix.target }})
-        run: rustup target add ${{ matrix.target }}
+      - name: Add Rust targets (${{ matrix.targets }})
+        run: rustup target add ${{ matrix.targets }}
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Build native binding (${{ matrix.target }})
-        run: pnpm exec napi build --release --platform --target ${{ matrix.target }} --cargo-cwd crates/fast-test-prune-core --js false
+      - name: Build native bindings (${{ matrix.targets }})
+        shell: bash
+        run: |
+          for t in ${{ matrix.targets }}; do
+            pnpm exec napi build --release --platform --target "$t" --cargo-cwd crates/fast-test-prune-core --js false
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: napi-${{ matrix.target }}
+          name: napi-${{ matrix.name }}
           path: "*.node"
 
   release:
