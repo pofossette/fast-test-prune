@@ -124,7 +124,9 @@ npx fast-test-prune --explain
 
 ---
 
-## 实证数据（大型 Monorepo 回测）
+## 实证数据
+
+### 1. 内部大型 Monorepo 回测（TrapMap）
 
 约 **28.0 万行** TS/TSX（**1,602** 个文件，业务 17.1 万行 : 测试 10.9 万行 ≈ **1.57 : 1**）、**26 个 Vitest projects** 的真实仓库上：
 
@@ -134,6 +136,25 @@ npx fast-test-prune --explain
   - 加入**路径字面量弱边**后降至 **~14%**；
   - 再加入**限流 Co-change** 压至 **~6%~7%**。
 - 漏报由 CI 全量运行（100%）兜底；本插件只负责本地与 Agent 循环的快速反馈。
+
+### 2. 10 个知名开源仓库离线回测（零历史冷启动）
+
+通过 [scripts/benchmark-replay.mjs](scripts/benchmark-replay.mjs)（[OSS Benchmark Replay](.github/workflows/benchmark-oss.yml)）在无历史 `durations.json`、无 `node_modules` 的浅克隆上，各取最近 **15 个 `fix` 提交**并**刻意屏蔽 `changed-test` 自召回信号**（10s 紧预算，对比线性耗时 `exp=1.0` 与默认阻尼 `exp=0.2`）：
+
+| 仓库                | 有效提交 | 线性 (`exp=1.0`) | 默认阻尼 (`exp=0.2`) | 纯分数 (`score`) | 选测 P50 |
+| ------------------- | -------: | ---------------: | -------------------: | ---------------: | -------: |
+| `pmndrs/zustand`    |     8/15 |       **100.0%** |           **100.0%** |       **100.0%** |   0.09ms |
+| `sveltejs/svelte`   |     3/15 |       **100.0%** |           **100.0%** |       **100.0%** |   6.43ms |
+| `honojs/hono`       |    14/15 |            79.8% |            **85.7%** |        **95.2%** |   0.30ms |
+| `nestjs/nest`       |    15/15 |            39.4% |            **84.4%** |        **84.4%** |   0.60ms |
+| `vuejs/core`        |    15/15 |            33.3% |            **73.3%** |        **86.7%** |   0.34ms |
+| `tanstack/router`   |    11/15 |            63.6% |                63.6% |            63.6% |   1.17ms |
+| `trpc/trpc`         |    13/15 |            46.2% |            **53.8%** |        **53.8%** |   0.51ms |
+| `vitest-dev/vitest` |    13/15 |            40.4% |                40.4% |            40.4% |   0.98ms |
+| `facebook/react`    |    13/15 |            34.6% |                34.6% |            34.6% |   0.31ms |
+| `colinhacks/zod`    |    15/15 |            13.3% |            **28.9%** |        **35.6%** |   0.52ms |
+
+> 注：`vitest`、`react` 等仓库存在大量通过字符串/fixture 目录拉起子进程或 Haste 隐式模块名的测试，在完全屏蔽 `changed-test` 信号下静态图不可达；真实开发中配合 `changed-test`、`importDurations` 运行时补边与 `// @prune-watch` 注解可进一步覆盖。
 
 ---
 
