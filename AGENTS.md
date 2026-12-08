@@ -46,7 +46,8 @@ Single test file: `pnpm exec vitest run test/<file>.test.ts`.
 ## Layout
 
 - `src/core/` — pure planner: diff, parser, import graph, selection,
-  co-change, state, explain-trace formatting.
+  co-change, state, explain-trace formatting, historical replay benchmark
+  (`benchmark.ts`).
 - `src/native/` — optional NAPI-RS binding: platform loader with TS fallback
   (`binding.ts`) and rule pre-matching / Map↔object bridging (`bridge.ts`).
 - `crates/fast-test-prune-core/` — Rust native core (NAPI-RS + gix + oxc +

@@ -24,6 +24,24 @@ export {
 
 // Core, vitest-free building blocks (usable for offline backtests).
 export {
+  type AblationVariant,
+  type CommitBudgetEval,
+  type DiscoverCommitsOptions,
+  type DiscoverCommitsResult,
+  discoverReplayCommits,
+  formatJsonReport,
+  formatMarkdownReport,
+  type ReplayCommit,
+  type ReplayOptions,
+  type ReplayReport,
+  type ReplayResolverContext,
+  type ReplayResolverFactory,
+  replayHistory,
+  type SkippedCommit,
+  type VariantAggregate,
+  type VariantBudgetRow,
+} from './core/benchmark.js';
+export {
   type CoChangeOptions,
   type CoChangeOutput,
   computeCoChange,
