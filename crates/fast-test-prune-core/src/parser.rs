@@ -11,7 +11,7 @@
 //!
 //! Never fails: unparsable modules yield no edges (callers fail open).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
     Argument, ArrayPattern, ArrayPatternElement, BindingPattern, CallExpression, Declaration,
@@ -26,6 +26,73 @@ use crate::types::{EdgeKind, Names, ParsedImportOutput, ParsedModuleOutput};
 
 const MOCK_OBJECTS: [&str; 2] = ["vi", "jest"];
 const MOCK_METHODS: [&str; 4] = ["mock", "doMock", "importActual", "importMock"];
+
+const PRUNE_WATCH_MARKER: &str = "@prune-watch";
+
+/// Tokenize one comment body for `@prune-watch` annotations (JSdoc-style
+/// continuation lines start with `*`, which is stripped first).
+fn collect_watch_globs(body: &str, globs: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let trimmed = body.trim_start();
+    let body = trimmed.strip_prefix('*').map(str::trim_start).unwrap_or(trimmed);
+    for segment in body.split(PRUNE_WATCH_MARKER).skip(1) {
+        for token in segment.split(|c: char| c.is_whitespace() || c == ',') {
+            if !token.is_empty() && seen.insert(token.to_string()) {
+                globs.push(token.to_string());
+            }
+        }
+    }
+}
+
+/**
+ * Extract self-declared `// @prune-watch <glob...>` annotations from the file
+ * header: the run of line/block comments (and blank lines) at the very top of
+ * the file, before the first statement. Globs are space- or comma-separated,
+ * may span multiple annotation lines, and are deduplicated in first-seen
+ * order. Extraction is purely textual (no AST), so it works even on files the
+ * parser cannot handle. Kept algorithm-identical to the TS port
+ * (`extractWatchGlobs` in src/core/parser.ts).
+ */
+pub fn extract_watch_globs(content: &str) -> Vec<String> {
+    let mut globs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut in_block = false;
+    for (index, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if index == 0 && line.starts_with("#!") {
+            continue;
+        }
+        if in_block {
+            match line.find("*/") {
+                Some(end) => {
+                    collect_watch_globs(&line[..end], &mut globs, &mut seen);
+                    in_block = false;
+                }
+                None => collect_watch_globs(line, &mut globs, &mut seen),
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("//") {
+            collect_watch_globs(rest, &mut globs, &mut seen);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => collect_watch_globs(&rest[..end], &mut globs, &mut seen),
+                None => {
+                    collect_watch_globs(rest, &mut globs, &mut seen);
+                    in_block = true;
+                }
+            }
+            continue;
+        }
+        // First non-comment, non-blank line ends the header.
+        break;
+    }
+    globs
+}
 
 /// JSStr values are only `&str`-convertible when free of lone surrogates;
 /// fall back to the (lossy) Display for the pathological case.
@@ -295,6 +362,9 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
         imports,
         exports: exports.into_iter().collect(),
         path_literals,
+        // Header annotations are extracted textually, independent of the AST,
+        // so even an unparsable file keeps its self-declared watch globs.
+        watch_globs: extract_watch_globs(content),
     }
 }
 
@@ -384,5 +454,30 @@ mod tests {
         let parsed = parse_module("const = ;;; not valid ts {{{", "x.ts");
         assert!(parsed.imports.is_empty());
         assert!(parsed.exports.is_empty());
+    }
+
+    #[test]
+    fn extracts_prune_watch_header_annotations() {
+        let parsed = parse_module(
+            "// @prune-watch docs/** AGENTS.md, packages/foo/src/**\n// @prune-watch docs/**\nimport { x } from './mod';",
+            "x.test.ts",
+        );
+        assert_eq!(
+            parsed.watch_globs,
+            vec![
+                "docs/**".to_string(),
+                "AGENTS.md".to_string(),
+                "packages/foo/src/**".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_watch_annotations_support_block_headers_and_stop_at_code() {
+        let parsed = parse_module(
+            "/*\n * @prune-watch docs/**\n */\nconst a = 1;\n// @prune-watch ignored/**",
+            "x.test.ts",
+        );
+        assert_eq!(parsed.watch_globs, vec!["docs/**".to_string()]);
     }
 }

@@ -29,7 +29,12 @@ import {
   touchedSymbolsOf,
 } from './core/diff.js';
 import { formatExplainTrace } from './core/explain.js';
-import { cachedExportsOf, loadGraphCache, updateGraphCache } from './core/graph.js';
+import {
+  cachedExportsOf,
+  loadGraphCache,
+  updateGraphCache,
+  watchGlobsFromCache,
+} from './core/graph.js';
 import { renderJsonPlan } from './core/json-output.js';
 import {
   CommandLineError,
@@ -40,7 +45,7 @@ import {
   runExternalRunner,
 } from './core/runner.js';
 import { planWithinBudget, selectImpactedTests } from './core/selection.js';
-import { durationForMs, loadDurations } from './core/state.js';
+import { durationForMs, loadDurations, loadPinnedTests } from './core/state.js';
 import type {
   BudgetPlan,
   PruningConstraints,
@@ -409,6 +414,10 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
       touchedSymbols,
       extraGraphCandidates: diff.deleted.filter((f) => !isTestFile(f)),
       coChange: coChange?.edges,
+      // Read-only like the rest of the CLI: pins and `@prune-watch` globs are
+      // loaded from the state dir, never written.
+      pinnedTests: loadPinnedTests(join(stateDirAbs, 'pinned.json')),
+      watchGlobs: watchGlobsFromCache(graphCache),
       channels: options.channels,
       weights: options.weights,
       fusion: options.fusion,

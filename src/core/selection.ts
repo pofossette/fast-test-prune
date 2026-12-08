@@ -144,8 +144,39 @@ const SCORE = {
   pathLiteral: 40,
   /** Co-change base score, scaled by per-edge confidence. */
   coChange: 60,
+  /** Last-failure pinned tests run mandatory, like a changed test. */
+  pinned: 100,
+  /** Self-declared `@prune-watch` match — as strong as a direct import. */
+  pruneWatch: 80,
   projectTests: 25,
 } as const;
+
+// ── `@prune-watch` glob matching ──────────────────────────────────────
+
+/**
+ * Match a repo-relative path against a self-declared `@prune-watch` glob:
+ * `**` crosses `/`, `*` and `?` stay within one path segment, everything
+ * else is literal. Kept algorithm-identical to the Rust port
+ * (`watch_glob_match` in crates/fast-test-prune-core/src/selection.rs).
+ */
+export function matchWatchGlob(pattern: string, path: string): boolean {
+  const p = [...pattern];
+  const s = [...path];
+  const inner = (pi: number, si: number): boolean => {
+    if (pi === p.length) return si === s.length;
+    if (p[pi] === '*') {
+      if (p[pi + 1] === '*') {
+        // '**' matches any run of characters, '/' included.
+        return inner(pi + 2, si) || (si < s.length && inner(pi, si + 1));
+      }
+      return inner(pi + 1, si) || (si < s.length && s[si] !== '/' && inner(pi, si + 1));
+    }
+    if (si === s.length) return false;
+    if (p[pi] === '?') return s[si] !== '/' && inner(pi + 1, si + 1);
+    return p[pi] === s[si] && inner(pi + 1, si + 1);
+  };
+  return inner(0, 0);
+}
 
 /** Extra weight for a second independent recall channel (sub-linear fusion). */
 const SECOND_CHANNEL_BONUS = 0.25;
@@ -168,6 +199,17 @@ export interface SelectImpactedTestsInput {
    * dependency traversal as extra roots.
    */
   coChange?: Map<string, CoChangeTarget[]> | undefined;
+  /**
+   * Last-failure pinned test files (`.fast-test-prune/pinned.json`): recalled
+   * mandatory so a fix-verify loop never loses them to budget pruning.
+   */
+  pinnedTests?: readonly string[] | undefined;
+  /**
+   * Test file → self-declared `// @prune-watch` globs (see
+   * `watchGlobsFromCache`). A changed file matching any glob recalls the
+   * declaring test.
+   */
+  watchGlobs?: ReadonlyMap<string, readonly string[]> | undefined;
   /** Known projects for path affinity; falls back to two-segment heuristic. */
   projects?: readonly ProjectInfo[];
   /** Caller rules take precedence over DEFAULT_RULES. */
@@ -269,6 +311,8 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     runtimeOnly: input.channels?.runtimeOnly ?? true,
     pathLiteral: input.channels?.pathLiteral ?? true,
     coChange: input.channels?.coChange ?? true,
+    pinned: input.channels?.pinned ?? true,
+    pruneWatch: input.channels?.pruneWatch ?? true,
   };
   const weights = {
     changedTest: input.weights?.changedTest ?? SCORE.changedTest,
@@ -281,6 +325,8 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     runtimeOnly: input.weights?.runtimeOnly ?? SCORE.runtimeOnly,
     pathLiteral: input.weights?.pathLiteral ?? SCORE.pathLiteral,
     coChange: input.weights?.coChange ?? SCORE.coChange,
+    pinned: input.weights?.pinned ?? SCORE.pinned,
+    pruneWatch: input.weights?.pruneWatch ?? SCORE.pruneWatch,
   };
   const rules: readonly AssociationRule[] = channels.configRules
     ? [...(input.rules ?? []), ...DEFAULT_RULES]
@@ -383,6 +429,39 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     }
     if (channels.dependency && /\.(?:[cm]?tsx?|[cm]?jsx?|sql|json|ya?ml|proto|go)$/.test(file)) {
       graphCandidates.push(file);
+    }
+  }
+
+  // Last-failure pinning: previously failed tests are recalled mandatory so a
+  // fix-verify loop never loses them to budget pruning. Pins not in the
+  // collected test set (deleted/renamed files) are ignored — the reporter
+  // prunes them from pinned.json.
+  if (channels.pinned) {
+    for (const file of input.pinnedTests ?? []) {
+      if (testSet.has(file)) upsert(tests, file, weights.pinned, true, { kind: 'pinned' });
+    }
+  }
+
+  // Self-declared `// @prune-watch` annotations: a changed file matching any
+  // of a test file's globs recalls the declaring test. This explicit opt-in
+  // applies even to files a declarative rule ignored (e.g. docs) — the
+  // annotation is the test author's deliberate association.
+  if (channels.pruneWatch && input.watchGlobs !== undefined && input.watchGlobs.size > 0) {
+    for (const [test, globs] of input.watchGlobs) {
+      if (!testSet.has(test)) continue;
+      for (const changed of input.changedFiles) {
+        for (const pattern of globs) {
+          if (matchWatchGlob(pattern, changed)) {
+            upsert(tests, test, weights.pruneWatch, false, {
+              kind: 'prune-watch',
+              source: changed,
+              pattern,
+            });
+            matchedChanged.add(changed);
+            break; // One matching glob per changed file is enough.
+          }
+        }
+      }
     }
   }
 

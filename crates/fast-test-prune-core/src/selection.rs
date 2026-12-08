@@ -36,6 +36,8 @@ struct Weights {
     runtime_only: f64,
     path_literal: f64,
     co_change: f64,
+    pinned: f64,
+    prune_watch: f64,
 }
 
 const DEFAULT_WEIGHTS: Weights = Weights {
@@ -49,7 +51,44 @@ const DEFAULT_WEIGHTS: Weights = Weights {
     runtime_only: 40.0,
     path_literal: 40.0,
     co_change: 60.0,
+    pinned: 100.0,
+    prune_watch: 80.0,
 };
+
+// ── `@prune-watch` glob matching ──────────────────────────────────────
+
+fn glob_inner(p: &[char], pi: usize, s: &[char], si: usize) -> bool {
+    if pi == p.len() {
+        return si == s.len();
+    }
+    if p[pi] == '*' {
+        if pi + 1 < p.len() && p[pi + 1] == '*' {
+            // '**' matches any run of characters, '/' included.
+            return glob_inner(p, pi + 2, s, si) || (si < s.len() && glob_inner(p, pi, s, si + 1));
+        }
+        return glob_inner(p, pi + 1, s, si)
+            || (si < s.len() && s[si] != '/' && glob_inner(p, pi, s, si + 1));
+    }
+    if si == s.len() {
+        return false;
+    }
+    if p[pi] == '?' {
+        return s[si] != '/' && glob_inner(p, pi + 1, s, si + 1);
+    }
+    p[pi] == s[si] && glob_inner(p, pi + 1, s, si + 1)
+}
+
+/**
+ * Match a repo-relative path against a self-declared `@prune-watch` glob:
+ * `**` crosses `/`, `*` and `?` stay within one path segment, everything
+ * else is literal. Kept algorithm-identical to the TS port
+ * (`matchWatchGlob` in src/core/selection.ts).
+ */
+pub fn watch_glob_match(pattern: &str, path: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = path.chars().collect();
+    glob_inner(&p, 0, &s, 0)
+}
 
 pub fn is_parseable(path: &str) -> bool {
     const PARSEABLE_SUFFIXES: [&str; 8] =
@@ -166,6 +205,8 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         input.channels.runtime_only.unwrap_or(true),
         input.channels.path_literal.unwrap_or(true),
         input.channels.co_change.unwrap_or(true),
+        input.channels.pinned.unwrap_or(true),
+        input.channels.prune_watch.unwrap_or(true),
     );
     let (
         ch_changed_test,
@@ -175,6 +216,8 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         ch_runtime_only,
         ch_path_literal,
         ch_co_change,
+        ch_pinned,
+        ch_prune_watch,
     ) = channels;
     let weights = Weights {
         changed_test: input
@@ -214,6 +257,11 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             .path_literal
             .unwrap_or(DEFAULT_WEIGHTS.path_literal),
         co_change: input.weights.co_change.unwrap_or(DEFAULT_WEIGHTS.co_change),
+        pinned: input.weights.pinned.unwrap_or(DEFAULT_WEIGHTS.pinned),
+        prune_watch: input
+            .weights
+            .prune_watch
+            .unwrap_or(DEFAULT_WEIGHTS.prune_watch),
     };
     let rule_decisions: HashMap<&str, &crate::types::RuleDecision> = if ch_config_rules {
         input
@@ -364,6 +412,52 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         }
         if ch_dependency && is_dependency_candidate(file) {
             graph_candidates.push(file.to_string());
+        }
+    }
+
+    // Last-failure pinning: previously failed tests are recalled mandatory so
+    // a fix-verify loop never loses them to budget pruning. Pins not in the
+    // collected test set (deleted/renamed files) are ignored — the reporter
+    // prunes them from pinned.json.
+    if ch_pinned {
+        for file in &input.pinned_tests {
+            if test_set.contains(file.as_str()) {
+                upsert(&mut tests, file, weights.pinned, true, RecallReason::Pinned);
+            }
+        }
+    }
+
+    // Self-declared `// @prune-watch` annotations: a changed file matching
+    // any of a test file's globs recalls the declaring test. This explicit
+    // opt-in applies even to files a declarative rule ignored (e.g. docs) —
+    // the annotation is the test author's deliberate association.
+    if ch_prune_watch && !input.watch_globs.is_empty() {
+        for (test, globs) in &input.watch_globs {
+            if !test_set.contains(test.as_str()) {
+                continue;
+            }
+            for changed in &input.changed_files {
+                let mut matched = false;
+                for pattern in globs {
+                    if watch_glob_match(pattern, changed) {
+                        upsert(
+                            &mut tests,
+                            test,
+                            weights.prune_watch,
+                            false,
+                            RecallReason::PruneWatch {
+                                source: changed.clone(),
+                                pattern: pattern.clone(),
+                            },
+                        );
+                        matched = true;
+                        break; // One matching glob per changed file is enough.
+                    }
+                }
+                if matched {
+                    matched_changed.insert(changed.as_str());
+                }
+            }
         }
     }
 
@@ -856,6 +950,65 @@ mod tests {
         let selection = select_impacted_tests(&input);
         assert_score_close(score_of(&selection, "packages/foo/test/bar.test.ts"), 55.0);
         assert_score_close(score_of(&selection, "packages/other/test/bar.test.ts"), 5.0);
+    }
+
+    #[test]
+    fn watch_glob_match_semantics() {
+        assert!(watch_glob_match("docs/**", "docs/a/b.md"));
+        assert!(watch_glob_match("docs/**", "docs/"));
+        assert!(watch_glob_match("AGENTS.md", "AGENTS.md"));
+        assert!(!watch_glob_match("AGENTS.md", "docs/AGENTS.md"));
+        assert!(watch_glob_match("src/*", "src/a.ts"));
+        assert!(!watch_glob_match("src/*", "src/a/b.ts"));
+        assert!(watch_glob_match("src/*.test.ts", "src/foo.test.ts"));
+        assert!(watch_glob_match("src/?.ts", "src/a.ts"));
+        assert!(!watch_glob_match("src/?.ts", "src/ab.ts"));
+        assert!(watch_glob_match("**/*.test.ts", "a/b/c.test.ts"));
+    }
+
+    #[test]
+    fn pinned_tests_are_recalled_mandatory() {
+        let mut input = base_input(&[]);
+        input.pinned_tests = vec![
+            "packages/foo/test/baz.test.ts".to_string(),
+            // Deleted/uncollected pins are ignored.
+            "packages/foo/test/gone.test.ts".to_string(),
+        ];
+        let selection = select_impacted_tests(&input);
+        assert_eq!(selection.tests.len(), 1);
+        assert_eq!(selection.tests[0].file, "packages/foo/test/baz.test.ts");
+        assert!(selection.tests[0].mandatory);
+        assert!(matches!(selection.tests[0].reasons[0], RecallReason::Pinned));
+
+        input.channels = ChannelsInput {
+            pinned: Some(false),
+            ..Default::default()
+        };
+        assert!(select_impacted_tests(&input).tests.is_empty());
+    }
+
+    #[test]
+    fn prune_watch_globs_recall_declaring_tests() {
+        let mut input = base_input(&["scripts/tool.yaml"]);
+        input.watch_globs = HashMap::from([(
+            "packages/foo/test/baz.test.ts".to_string(),
+            vec!["scripts/**".to_string(), "docs/**".to_string()],
+        )]);
+        let selection = select_impacted_tests(&input);
+        assert_score_close(score_of(&selection, "packages/foo/test/baz.test.ts"), 80.0);
+        assert!(matches!(
+            selection.tests[0].reasons[0],
+            RecallReason::PruneWatch { .. }
+        ));
+        assert!(selection.unmatched_files.is_empty());
+
+        input.channels = ChannelsInput {
+            prune_watch: Some(false),
+            ..Default::default()
+        };
+        let disabled = select_impacted_tests(&input);
+        assert!(disabled.tests.is_empty());
+        assert_eq!(disabled.unmatched_files, vec!["scripts/tool.yaml".to_string()]);
     }
 
     #[test]

@@ -31,12 +31,14 @@
    - **路径命名亲和**：`src/foo/bar.ts` 召回 `bar.test.ts(x)`，按「同包同相对目录 > 同包 > 跨包」分层赋分；跳过 `index`、`types` 等泛化文件名。变更的测试文件自身直接进入 `mandatory`。
    - **Barrel 符号级反向依赖图**：从变更文件沿反向边遍历，沿 `reexport` / `reexport-all` 传播受影响导出符号集；当某个 barrel/公共模块被大量无关测试引用时，仅放行命中受影响符号或 `*` 边（命名空间/动态/mock）的测试。
    - **声明式配置规则**：按规则表将构建配置（全局兜底）、部署资产（必跑冒烟集）、跨语言契约（如 Go/Rust 变更触发 TS 契约测试）映射到目标集。
+   - **Last-Failure Pinning**：上次运行失败的测试文件持久化在 `.fast-test-prune/pinned.json`，下次选测时以 `mandatory` 召回（reason `pinned`）；通过后自动摘除，文件删除时自动清理。
+   - **`// @prune-watch` 自声明注解**：测试文件头注释可声明 `// @prune-watch <glob...>`（多行、空格/逗号分隔），随 `graph.json` / `graph.bin` 缓存；变更文件命中任一 glob 即以 reason `prune-watch` 召回该测试（显式声明优先于 `docs` 等 ignore 规则）。
 3. **噪音抑制（Denoise）**
    - 限制反向遍历跳数上限（如 `maxHops`）；
    - 对高扇出公共节点引入**分项目轮询保底（Project Round-Robin Cap）**，防止单一子项目占满预算。
 4. **多路融合打分与风险密度排序**
    - 亚线性融合：`topScore + 0.25 * secondChannelScore`，避免单路重复计分，同时让多路交叉命中优于偶然同名；`fusion.mode` 可切换为 `sum`（全部相加）或 `max`（只取最高通道），`fusion.secondChannelFactor` 调整次通道系数。
-   - 各通道打分可通过 `weights` 覆盖（`changedTest` / `nameMappingSameDir` / `nameMappingSamePkg` / `nameMappingCrossPkg` / `dependencyBase` / `dependencyHopDecay` / `configRule`）；整条召回通道可通过 `channels` 关闭（`changedTest` / `nameMapping` / `dependency` / `configRules`）。
+   - 各通道打分可通过 `weights` 覆盖（`changedTest` / `nameMappingSameDir` / `nameMappingSamePkg` / `nameMappingCrossPkg` / `dependencyBase` / `dependencyHopDecay` / `configRule` / `runtimeOnly` / `pathLiteral` / `coChange` / `pinned` / `pruneWatch`）；整条召回通道可通过 `channels` 关闭（`changedTest` / `nameMapping` / `dependency` / `configRules` / `runtimeOnly` / `pathLiteral` / `coChange` / `pinned` / `pruneWatch`）。
    - 风险密度：`density = score / estimatedDurationMs`。
    - 冷启动耗时估算：无历史数据时按文件字节数做有界线性估算；有真实耗时后使用 EMA（指数移动平均）更新。
 5. **并发折算与预算截断**

@@ -10,10 +10,13 @@ import {
   emptyDurationStore,
   estimateDurationMs,
   loadDurations,
+  loadPinnedTests,
   mergeDurations,
   reconcileShadow,
   type StatsRecord,
   saveDurations,
+  savePinnedTests,
+  updatePinnedTests,
 } from '../src/core/state.js';
 import type { BudgetPlan, Selection } from '../src/core/types.js';
 
@@ -93,6 +96,47 @@ describe('stats.jsonl', () => {
     expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[0]!).selectedCount).toBe(3);
     expect(JSON.parse(lines[1]!).selectedCount).toBe(5);
+  });
+});
+
+describe('last-failure pinning (pinned.json)', () => {
+  it('load/save round-trips and corrupt files degrade to empty', () => {
+    const path = join(dir, 'pinned.json');
+    savePinnedTests(path, ['test/a.test.ts', 'test/b.test.ts']);
+    expect(loadPinnedTests(path)).toEqual(['test/a.test.ts', 'test/b.test.ts']);
+
+    expect(loadPinnedTests(join(dir, 'missing-pinned.json'))).toEqual([]);
+    writeFileSync(join(dir, 'broken-pinned.json'), '{"version": 2, "pinned": []}');
+    expect(loadPinnedTests(join(dir, 'broken-pinned.json'))).toEqual([]);
+    writeFileSync(join(dir, 'garbage-pinned.json'), 'not json');
+    expect(loadPinnedTests(join(dir, 'garbage-pinned.json'))).toEqual([]);
+    writeFileSync(join(dir, 'mixed-pinned.json'), '{"version":1,"pinned":["a.test.ts",1,""]}');
+    expect(loadPinnedTests(join(dir, 'mixed-pinned.json'))).toEqual(['a.test.ts']);
+  });
+
+  it('updatePinnedTests pins failures, unpins passes and prunes deleted files', () => {
+    const next = updatePinnedTests(
+      ['test/old.test.ts', 'test/flaky.test.ts', 'test/gone.test.ts'],
+      {
+        failed: ['test/new.test.ts', 'test/flaky.test.ts'],
+        passed: ['test/old.test.ts'],
+        exists: (file) => file !== 'test/gone.test.ts',
+      },
+    );
+    expect(next).toEqual(['test/flaky.test.ts', 'test/new.test.ts']);
+  });
+
+  it('updatePinnedTests dedupes and sorts; exists is optional', () => {
+    expect(
+      updatePinnedTests([], {
+        failed: ['test/b.test.ts', 'test/a.test.ts', 'test/b.test.ts'],
+        passed: [],
+      }),
+    ).toEqual(['test/a.test.ts', 'test/b.test.ts']);
+    // Without an existence check, stale pins survive (fail open).
+    expect(updatePinnedTests(['test/stale.test.ts'], { failed: [], passed: [] })).toEqual([
+      'test/stale.test.ts',
+    ]);
   });
 });
 

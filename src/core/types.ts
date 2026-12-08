@@ -47,7 +47,11 @@ export type RecallReason =
   | { kind: 'runtime-only'; source: RepoPath }
   | { kind: 'path-literal'; source: RepoPath }
   | { kind: 'co-change'; source: RepoPath }
-  | { kind: 'rule'; rule: string };
+  | { kind: 'rule'; rule: string }
+  /** Pinned by its last failure (`.fast-test-prune/pinned.json`). */
+  | { kind: 'pinned' }
+  /** Self-declared `// @prune-watch <glob>` annotation in the test file. */
+  | { kind: 'prune-watch'; source: RepoPath; pattern: string };
 
 export interface SelectedTest {
   /** Repo-relative test file path. */
@@ -122,6 +126,10 @@ export interface RecallChannels {
   pathLiteral?: boolean;
   /** Capped git co-change recall. Default true. */
   coChange?: boolean;
+  /** Last-failure pinning (mandatory recall of pinned tests). Default true. */
+  pinned?: boolean;
+  /** Self-declared `// @prune-watch` glob recall. Default true. */
+  pruneWatch?: boolean;
 }
 
 /** Per-channel score weights (defaults in parentheses). */
@@ -146,6 +154,10 @@ export interface RecallWeights {
   pathLiteral?: number;
   /** Co-change base score, scaled by confidence (60). */
   coChange?: number;
+  /** Last-failure pinned test score (100). */
+  pinned?: number;
+  /** `@prune-watch` glob match score (80). */
+  pruneWatch?: number;
 }
 
 /** How multi-channel evidence for one test fuses into a single score. */
@@ -281,5 +293,9 @@ export function formatReason(reason: RecallReason): string {
       return `cochange:${reason.source}`;
     case 'rule':
       return `rule:${reason.rule}`;
+    case 'pinned':
+      return 'pinned';
+    case 'prune-watch':
+      return `watch:${reason.source}(${reason.pattern})`;
   }
 }

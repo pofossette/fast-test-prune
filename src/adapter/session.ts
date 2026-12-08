@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import type { Vitest } from 'vitest/node';
@@ -29,6 +29,7 @@ import {
   mergeRuntimeEdges,
   saveGraphCache,
   updateGraphCache,
+  watchGlobsFromCache,
 } from '../core/graph.js';
 import {
   type AssociationRule,
@@ -41,8 +42,11 @@ import {
   type DurationStore,
   durationForMs,
   loadDurations,
+  loadPinnedTests,
   mergeDurations,
   saveDurations,
+  savePinnedTests,
+  updatePinnedTests,
 } from '../core/state.js';
 import type {
   BudgetPlan,
@@ -128,6 +132,8 @@ interface WarmState {
   graphCache: GraphCache;
   changedFiles: string[];
   deletedFiles: string[];
+  /** Last-failure pinned tests, loaded from `<stateDir>/pinned.json`. */
+  pinnedTests: string[];
   selection: Selection | null;
   plan: BudgetPlan | null;
   universe: Set<string>;
@@ -306,6 +312,11 @@ export class BudgetSession {
         ? { ...nativeDiff, patchByFile: new Map<string, string>() }
         : getChangedFilesWithPatch(repoRoot, diffOptions);
 
+    // Last-failure pins are loaded before the empty-diff shortcut: with no
+    // changes but outstanding pins, selection must still run (the pinned
+    // tests are the whole plan).
+    const pinnedTests = loadPinnedTests(join(stateDirAbs, 'pinned.json'));
+
     const base: Omit<
       WarmState,
       'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols' | 'coChange'
@@ -318,6 +329,7 @@ export class BudgetSession {
       graphCache,
       changedFiles: diff?.changed ?? [],
       deletedFiles: diff?.deleted ?? [],
+      pinnedTests,
       durationMs: 0,
     };
 
@@ -344,7 +356,7 @@ export class BudgetSession {
         durationMs: performance.now() - startedAt,
       };
     }
-    if (diff.changed.length === 0 && diff.deleted.length === 0) {
+    if (diff.changed.length === 0 && diff.deleted.length === 0 && pinnedTests.length === 0) {
       return {
         ...base,
         selection: {
@@ -472,6 +484,8 @@ export class BudgetSession {
         touchedSymbols: warm.touchedSymbols,
         extraGraphCandidates: diffDeleted.filter((f) => !isTestFile(f)),
         coChange: warm.coChange ?? undefined,
+        pinnedTests: warm.pinnedTests,
+        watchGlobs: watchGlobsFromCache(graphCache),
         projects,
         rules: this.options.rules,
         collectOptions,
@@ -538,6 +552,30 @@ export class BudgetSession {
       join(planned.repoRoot, planned.stateDir, 'durations.json'),
       planned.durationStore,
     );
+  }
+
+  /**
+   * Reconcile `.fast-test-prune/pinned.json` after a run: newly failed tests
+   * are pinned, passed tests are unpinned and pins of deleted files are
+   * pruned. Never creates the file when there is nothing to record. Returns
+   * the resulting pinned set.
+   */
+  writePinnedTests(
+    planned: PlannedSession,
+    update: { failed: readonly string[]; passed: readonly string[] },
+  ): string[] {
+    const path = join(planned.repoRoot, planned.stateDir, 'pinned.json');
+    const current = loadPinnedTests(path);
+    const next = updatePinnedTests(current, {
+      failed: update.failed,
+      passed: update.passed,
+      exists: (file) => existsSync(join(planned.repoRoot, file)),
+    });
+    if (next.length === 0 && current.length === 0) return next;
+    if (next.length !== current.length || next.some((file, i) => file !== current[i])) {
+      savePinnedTests(path, next);
+    }
+    return next;
   }
 
   /** Merge runtime edges into the graph cache and persist it. */

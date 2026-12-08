@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import type { ImportGraph } from '../src/core/graph.js';
 import {
   type AssociationRule,
+  matchWatchGlob,
   planWithinBudget,
   selectImpactedTests,
 } from '../src/core/selection.js';
+import { formatReason } from '../src/core/types.js';
 
 function emptyGraph(files: string[] = []): ImportGraph {
   return { reverse: new Map(), files: new Set(files) };
@@ -597,5 +599,120 @@ describe('selectImpactedTests: configurable channels, weights, fusion', () => {
       selectImpactedTests({ ...base, fusion: { mode: 'sublinear', secondChannelFactor: 0.5 } })
         .tests[0]?.score,
     ).toBe(80 + 0.5 * 25);
+  });
+});
+
+describe('matchWatchGlob', () => {
+  it('matches literals exactly and crosses segments only with **', () => {
+    expect(matchWatchGlob('AGENTS.md', 'AGENTS.md')).toBe(true);
+    expect(matchWatchGlob('AGENTS.md', 'docs/AGENTS.md')).toBe(false);
+    expect(matchWatchGlob('docs/**', 'docs/a/b/c.md')).toBe(true);
+    expect(matchWatchGlob('docs/**', 'docs/')).toBe(true);
+    expect(matchWatchGlob('docs/**', 'docsx/a.md')).toBe(false);
+    expect(matchWatchGlob('src/*', 'src/a.ts')).toBe(true);
+    expect(matchWatchGlob('src/*', 'src/a/b.ts')).toBe(false);
+    expect(matchWatchGlob('src/*.test.ts', 'src/foo.test.ts')).toBe(true);
+    expect(matchWatchGlob('src/?.ts', 'src/a.ts')).toBe(true);
+    expect(matchWatchGlob('src/?.ts', 'src/ab.ts')).toBe(false);
+    expect(matchWatchGlob('**/*.test.ts', 'a/b/c.test.ts')).toBe(true);
+  });
+});
+
+describe('selectImpactedTests: last-failure pinning', () => {
+  const input = {
+    changedFiles: [] as string[],
+    allTestFiles: ALL_TESTS,
+    graph: emptyGraph(),
+    projects: PROJECTS,
+  };
+
+  it('pinned tests are recalled mandatory with a pinned reason', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      pinnedTests: ['packages/foo/test/baz.test.ts', 'packages/foo/test/gone.test.ts'],
+    });
+    expect(selection.tests).toHaveLength(1);
+    const pinned = selection.tests[0]!;
+    expect(pinned.file).toBe('packages/foo/test/baz.test.ts');
+    expect(pinned.mandatory).toBe(true);
+    // noisy-or caps single-channel evidence at 0.99 → 100 fuses to 99.
+    expect(pinned.score).toBeCloseTo(99, 6);
+    expect(pinned.reasons).toEqual([{ kind: 'pinned' }]);
+    expect(formatReason(pinned.reasons[0]!)).toBe('pinned');
+  });
+
+  it('channels.pinned = false disables the recall', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      pinnedTests: ['packages/foo/test/baz.test.ts'],
+      channels: { pinned: false },
+    });
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('weights.pinned overrides the channel score', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      pinnedTests: ['packages/foo/test/baz.test.ts'],
+      weights: { pinned: 42 },
+    });
+    expect(selection.tests[0]?.score).toBeCloseTo(42, 6);
+  });
+});
+
+describe('selectImpactedTests: `// @prune-watch` annotations', () => {
+  const watchGlobs = new Map([
+    ['packages/foo/test/baz.test.ts', ['scripts/**', 'docs/**']],
+    // Not a collected test file — must be ignored.
+    ['packages/foo/test/gone.test.ts', ['scripts/**']],
+  ]);
+
+  it('a changed file matching a glob recalls the declaring test', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['scripts/tool.yaml'],
+      allTestFiles: ALL_TESTS,
+      graph: emptyGraph(),
+      projects: PROJECTS,
+      watchGlobs,
+    });
+    expect(selection.tests).toHaveLength(1);
+    const recalled = selection.tests[0]!;
+    expect(recalled.file).toBe('packages/foo/test/baz.test.ts');
+    expect(recalled.mandatory).toBe(false);
+    expect(recalled.score).toBeCloseTo(80, 6);
+    expect(recalled.reasons).toEqual([
+      { kind: 'prune-watch', source: 'scripts/tool.yaml', pattern: 'scripts/**' },
+    ]);
+    expect(formatReason(recalled.reasons[0]!)).toBe('watch:scripts/tool.yaml(scripts/**)');
+    // The match counts as a recall — the file is not reported unmatched.
+    expect(selection.unmatchedFiles).toEqual([]);
+  });
+
+  it('one matching glob per changed file produces one reason', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['docs/guide.md'],
+      allTestFiles: ALL_TESTS,
+      graph: emptyGraph(),
+      projects: PROJECTS,
+      watchGlobs,
+    });
+    // The docs 'ignore' rule does not suppress an explicit self-declared
+    // annotation.
+    expect(selection.tests.map((t) => t.file)).toEqual(['packages/foo/test/baz.test.ts']);
+    expect(selection.tests[0]?.reasons).toHaveLength(1);
+  });
+
+  it('channels.pruneWatch = false and weight overrides work', () => {
+    const base = {
+      changedFiles: ['scripts/tool.yaml'],
+      allTestFiles: ALL_TESTS,
+      graph: emptyGraph(),
+      projects: PROJECTS,
+      watchGlobs,
+    };
+    expect(selectImpactedTests({ ...base, channels: { pruneWatch: false } }).tests).toHaveLength(0);
+    expect(
+      selectImpactedTests({ ...base, weights: { pruneWatch: 55 } }).tests[0]?.score,
+    ).toBeCloseTo(55, 6);
   });
 });

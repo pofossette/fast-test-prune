@@ -132,6 +132,14 @@ export class BudgetReporter implements Reporter {
     }
     session.writeDurations(planned, observed);
 
+    // 1b. Last-failure pinning: newly failed test files are pinned (recalled
+    // mandatory on the next run), passed files are unpinned and pins whose
+    // file vanished are pruned.
+    session.writePinnedTests(planned, {
+      failed: [...this.failedFiles],
+      passed: [...this.moduleIds].filter((file) => !this.failedFiles.has(file)),
+    });
+
     // 2. Runtime edge merge (dynamic import / importActual blind spots).
     // importDurations is the transitive module-load closure: targets already
     // reachable from the test in the static AST graph must NOT become runtime

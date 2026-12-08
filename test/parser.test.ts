@@ -4,6 +4,7 @@ import {
   extractExportedSymbols,
   extractTouchedBySpans,
   extractTouchedExportedSymbols,
+  extractWatchGlobs,
   parseModule,
   topLevelStatementSpans,
 } from '../src/core/parser.js';
@@ -147,6 +148,61 @@ describe('extractTouchedExportedSymbols', () => {
 
   it('returns null for an empty export set (pure barrel)', () => {
     expect(extractTouchedExportedSymbols('anything', new Set())).toBeNull();
+  });
+});
+
+describe('extractWatchGlobs (`// @prune-watch` header annotations)', () => {
+  it('extracts space- and comma-separated globs from one line', () => {
+    const parsed = parseModule(`// @prune-watch docs/** AGENTS.md, packages/foo/src/**
+import { x } from './mod';
+    `);
+    expect(parsed.watchGlobs).toEqual(['docs/**', 'AGENTS.md', 'packages/foo/src/**']);
+  });
+
+  it('supports multiple annotation lines and dedupes in first-seen order', () => {
+    const parsed = parseModule(`// @prune-watch docs/**
+// @prune-watch docs/** src/**
+import { x } from './mod';
+    `);
+    expect(parsed.watchGlobs).toEqual(['docs/**', 'src/**']);
+  });
+
+  it('reads block-comment headers (incl. JSDoc-style continuations)', () => {
+    expect(
+      extractWatchGlobs(`/* @prune-watch docs/**, AGENTS.md */
+export const a = 1;
+    `),
+    ).toEqual(['docs/**', 'AGENTS.md']);
+    expect(
+      extractWatchGlobs(`/*
+ * @prune-watch src/**
+ */
+export const a = 1;
+    `),
+    ).toEqual(['src/**']);
+  });
+
+  it('stops at the first statement and skips shebang lines', () => {
+    expect(
+      extractWatchGlobs(`#!/usr/bin/env node
+// @prune-watch bin/**
+console.log('x');
+    `),
+    ).toEqual(['bin/**']);
+    expect(
+      extractWatchGlobs(`import { x } from './mod';
+// @prune-watch docs/**
+    `),
+    ).toEqual([]);
+  });
+
+  it('returns no globs for files without annotations', () => {
+    expect(
+      parseModule(`// just a comment
+export const a = 1;
+    `).watchGlobs,
+    ).toEqual([]);
+    expect(parseModule('const = ;;; not valid ts {{{').watchGlobs).toEqual([]);
   });
 });
 

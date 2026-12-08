@@ -109,6 +109,13 @@ export function selectImpactedTestsNative(input: SelectImpactedTestsInput): Sele
     ),
     extraGraphCandidates: [...(input.extraGraphCandidates ?? [])],
     coChange: Object.fromEntries(input.coChange ?? new Map<string, CoChangeTarget[]>()),
+    pinnedTests: [...(input.pinnedTests ?? [])],
+    watchGlobs: Object.fromEntries(
+      [...(input.watchGlobs ?? new Map<string, readonly string[]>())].map(([file, globs]) => [
+        file,
+        [...globs],
+      ]),
+    ),
     projects: [...(input.projects ?? [])],
     ruleDecisions: preMatchRuleDecisions(rules, input.changedFiles, input.allTestFiles),
     collectOptions: input.collectOptions ?? {},
