@@ -1013,10 +1013,10 @@ mod tests {
 
     #[test]
     fn prune_watch_globs_recall_declaring_tests() {
-        let mut input = base_input(&["scripts/tool.yaml"]);
+        let mut input = base_input(&["tool.yaml"]);
         input.watch_globs = HashMap::from([(
             "packages/foo/test/baz.test.ts".to_string(),
-            vec!["scripts/**".to_string(), "docs/**".to_string()],
+            vec!["*.yaml".to_string(), "docs/**".to_string()],
         )]);
         let selection = select_impacted_tests(&input);
         assert_score_close(score_of(&selection, "packages/foo/test/baz.test.ts"), 80.0);
@@ -1032,7 +1032,7 @@ mod tests {
         };
         let disabled = select_impacted_tests(&input);
         assert!(disabled.tests.is_empty());
-        assert_eq!(disabled.unmatched_files, vec!["scripts/tool.yaml".to_string()]);
+        assert_eq!(disabled.unmatched_files, vec!["tool.yaml".to_string()]);
     }
 
     #[test]
