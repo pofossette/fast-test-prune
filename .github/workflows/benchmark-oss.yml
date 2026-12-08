@@ -35,6 +35,10 @@ jobs:
           - colinhacks/zod
           - pmndrs/zustand
           - vitest-dev/vitest
+          - facebook/react
+          - vuejs/core
+          - trpc/trpc
+          - tanstack/router
     steps:
       - uses: actions/checkout@v4
         with:

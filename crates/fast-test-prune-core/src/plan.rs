@@ -56,6 +56,7 @@ fn comparator_for(strategy: &str) -> Comparator {
 
 pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     let comparator = comparator_for(input.ranking.strategy.as_deref().unwrap_or("density"));
+    let duration_exponent = input.ranking.duration_exponent.unwrap_or(1.0);
     let pruning = &input.pruning;
     let prior_weight = input
         .failure_prior_weight
@@ -74,13 +75,18 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
             // EMA failure-rate prior: recently failing tests get a gentle
             // score boost so real regressions claim budget first.
             let score = apply_failure_prior(t.score, input.failure_rates.get(&t.file).copied(), prior_weight);
+            let cost = if (duration_exponent - 1.0).abs() < f64::EPSILON {
+                estimated_ms
+            } else {
+                estimated_ms.powf(duration_exponent.max(0.0)).max(1.0)
+            };
             RankedTest {
                 file: t.file.clone(),
                 score,
                 mandatory: t.mandatory,
                 reasons: t.reasons.clone(),
                 estimated_ms,
-                density: score / estimated_ms,
+                density: score / cost,
             }
         })
         .collect();
@@ -499,6 +505,7 @@ mod tests {
             budget_ms: 100_000.0,
             ranking: RankingInput {
                 strategy: Some("score".to_string()),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -512,6 +519,7 @@ mod tests {
             budget_ms: 100_000.0,
             ranking: RankingInput {
                 strategy: Some("duration".to_string()),
+                ..Default::default()
             },
             ..Default::default()
         });

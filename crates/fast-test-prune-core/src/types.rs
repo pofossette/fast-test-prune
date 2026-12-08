@@ -356,6 +356,7 @@ pub struct CoChangeTarget {
 #[serde(rename_all = "camelCase", default)]
 pub struct RankingInput {
     pub strategy: Option<String>,
+    pub duration_exponent: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -185,11 +185,18 @@ export type RankingStrategy = 'density' | 'score' | 'duration';
 export interface RankingOptions {
   /**
    * Order in which tests claim the budget:
-   * - `density` (default): score / estimatedMs — max risk caught per second
+   * - `density` (default): score / estimatedMs^durationExponent — max risk caught per second
    * - `score`: highest fused score first, regardless of cost
    * - `duration`: cheapest tests first — max test count per budget
    */
   strategy?: RankingStrategy;
+  /**
+   * Exponent applied to `estimatedMs` in `density` mode:
+   * `density = score / Math.max(estimatedMs ** durationExponent, 1)`.
+   * Default 1.0 (linear). Values in (0, 1) (e.g. 0.5) damp the penalty on
+   * large integration/cold-start test files so high-confidence hits stay in budget.
+   */
+  durationExponent?: number;
 }
 
 /** Flexible pruning constraints applied alongside the time budget. */

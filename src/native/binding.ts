@@ -97,7 +97,7 @@ export interface NativePlanWithinBudgetInput {
   selection: Selection;
   estimates: Record<string, number>;
   budgetMs: number;
-  ranking: { strategy?: string };
+  ranking: { strategy?: string; durationExponent?: number };
   pruning: {
     minTests?: number;
     maxTests?: number;

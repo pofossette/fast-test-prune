@@ -644,13 +644,18 @@ export function planWithinBudget(
   options: PlanOptions = {},
 ): BudgetPlan {
   const comparator = comparatorFor(options.ranking?.strategy ?? 'density');
+  const durationExponent = options.ranking?.durationExponent ?? 1;
   const pruning = options.pruning ?? {};
   const wallCapMs = options.wallCapMs;
   const priorWeight = options.failurePriorWeight ?? DEFAULT_FAILURE_PRIOR_WEIGHT;
   const ranked: RankedTest[] = selection.tests.map((t) => {
     const estimatedMs = Math.max(estimateMs(t.file), 1);
     const score = applyFailurePrior(t.score, options.failureRates?.[t.file], priorWeight);
-    return { ...t, score, estimatedMs, density: score / estimatedMs };
+    const cost =
+      durationExponent === 1
+        ? estimatedMs
+        : Math.max(estimatedMs ** Math.max(durationExponent, 0), 1);
+    return { ...t, score, estimatedMs, density: score / cost };
   });
 
   const isProtected = (t: RankedTest): boolean =>

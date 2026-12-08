@@ -12,7 +12,7 @@
  * is only read; the replay itself runs in a disposable local clone.
  */
 
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -75,6 +75,12 @@ function ablationVariants() {
   }
   for (const strategy of ['score', 'duration']) {
     variants.push({ name: `rank-${strategy}`, ranking: { strategy } });
+  }
+  for (const durationExponent of [0.5, 0.35]) {
+    variants.push({
+      name: `rank-damped-${durationExponent}`,
+      ranking: { strategy: 'density', durationExponent },
+    });
   }
   return variants;
 }
@@ -169,11 +175,78 @@ function parseArgs(argv) {
 }
 
 /**
+ * Zero-install workspace package map: scans package.json files in the clone
+ * universe and maps `pkgName` / `pkgName/subpath` via `exports`, `main`,
+ * `module`, or `src/index` fallback into source files present in `universe`.
+ */
+function buildWorkspacePackageMap(repoRoot, universe) {
+  const pkgMap = new Map();
+  const pickTarget = (entry) => {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object') {
+      for (const key of ['import', 'module', 'development', 'default', 'types', 'require']) {
+        const hit = pickTarget(entry[key]);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  const resolveInPkg = (pkgDir, relTarget) => {
+    const clean = relTarget.replace(/^\.\//, '');
+    const joined = pkgDir ? `${pkgDir}/${clean}` : clean;
+    // Map dist/build outputs back to src/ when evaluating unbuilt clones.
+    const candidates = [
+      joined,
+      joined.replace(/\/(dist|build|lib)\//, '/src/').replace(/\.(mjs|cjs|js)$/, ''),
+      joined.replace(/\.(mjs|cjs|js)$/, ''),
+    ];
+    for (const c of candidates) {
+      const hit = resolutionCandidates(c).find((cand) => universe.has(cand));
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  for (const file of universe) {
+    if (file !== 'package.json' && !file.endsWith('/package.json')) continue;
+    if (file.split('/').length > 4) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(readFileSync(join(repoRoot, file), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!pkg || typeof pkg.name !== 'string') continue;
+    const pkgDir = file === 'package.json' ? '' : dirname(file);
+    const exps = pkg.exports;
+    if (typeof exps === 'string') {
+      const hit = resolveInPkg(pkgDir, exps);
+      if (hit) pkgMap.set(pkg.name, hit);
+    } else if (exps && typeof exps === 'object') {
+      for (const [sub, target] of Object.entries(exps)) {
+        if (!sub.startsWith('.')) continue;
+        const resolved = pickTarget(target);
+        if (!resolved || resolved.includes('*')) continue;
+        const spec = sub === '.' ? pkg.name : `${pkg.name}/${sub.slice(2)}`;
+        const hit = resolveInPkg(pkgDir, resolved);
+        if (hit) pkgMap.set(spec, hit);
+      }
+    }
+    if (!pkgMap.has(pkg.name)) {
+      const fallback =
+        (typeof pkg.module === 'string' && resolveInPkg(pkgDir, pkg.module)) ||
+        (typeof pkg.main === 'string' && resolveInPkg(pkgDir, pkg.main)) ||
+        resolveInPkg(pkgDir, 'src/index');
+      if (fallback) pkgMap.set(pkg.name, fallback);
+    }
+  }
+  return pkgMap;
+}
+
+/**
  * Resolver factory for the temp clone: relative specifiers + tsconfig paths
- * (read from the checked-out base), plus bare package specifiers resolved
- * through a node_modules symlink into the source repo. pnpm/npm workspace
- * symlinks realpath into the *source* repo, so package hits are translated
- * back into the clone before being matched against the base-state universe.
+ * (read from the checked-out base), zero-install workspace package.json
+ * exports, plus bare package specifiers resolved through node_modules.
  */
 function makeResolverFactory(originalRoot) {
   const originalReal = realpathSync(originalRoot).replace(/\\/g, '/');
@@ -189,9 +262,12 @@ function makeResolverFactory(originalRoot) {
       },
     ];
     const inner = createResolver(repoRoot, contexts, universe);
+    const workspaceMap = buildWorkspacePackageMap(repoRoot, universe);
     const cloneReal = cloneRealOf(repoRoot);
     const requires = new Map();
     const resolvePackageTranslated = (importer, specifier) => {
+      const wsHit = workspaceMap.get(specifier);
+      if (wsHit !== undefined) return wsHit;
       try {
         const dir = join(repoRoot, dirname(importer));
         let req = requires.get(dir);
