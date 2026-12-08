@@ -37,6 +37,10 @@ export class BudgetReporter implements Reporter {
   onInit(ctx: Vitest): void {
     this.ctx = ctx;
     this.session = getSession(ctx);
+    // Run the git/cache/symbol phases now — before glob and worker-fork
+    // contention — so plan() at sort() time only does the spec-dependent
+    // select+budget steps. No-op when the plugin is inactive.
+    this.session.prewarm();
   }
 
   onTestRunStart(): void {

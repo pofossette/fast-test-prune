@@ -16,7 +16,7 @@ import type { GitDiffOptions } from '../src/core/diff.js';
 import { createVitestDouble } from './helpers/vitest-double.js';
 
 const captured = vi.hoisted(() => ({
-  getChangedFiles: [] as (GitDiffOptions | undefined)[],
+  getChangedFilesWithPatch: [] as (GitDiffOptions | undefined)[],
   touchedSymbolsOf: [] as GitDiffOptions[],
 }));
 
@@ -24,9 +24,9 @@ vi.mock('../src/core/diff.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../src/core/diff.js')>();
   return {
     ...mod,
-    getChangedFiles: (repoRoot: string, options?: GitDiffOptions) => {
-      captured.getChangedFiles.push(options);
-      return mod.getChangedFiles(repoRoot, options);
+    getChangedFilesWithPatch: (repoRoot: string, options?: GitDiffOptions) => {
+      captured.getChangedFilesWithPatch.push(options);
+      return mod.getChangedFilesWithPatch(repoRoot, options);
     },
     touchedSymbolsOf: (
       repoRoot: string,
@@ -63,7 +63,7 @@ describe('BudgetSession diff env propagation', () => {
       savedEnv[key] = process.env[key];
       delete process.env[key];
     }
-    captured.getChangedFiles.length = 0;
+    captured.getChangedFilesWithPatch.length = 0;
     captured.touchedSymbolsOf.length = 0;
 
     repo = mkdtempSync(join(tmpdir(), 'vitest-budget-env-'));
@@ -106,10 +106,10 @@ describe('BudgetSession diff env propagation', () => {
     const planned = session.plan(['test/foo.test.ts']);
     expect(planned).not.toBeNull();
 
-    expect(captured.getChangedFiles).toHaveLength(1);
+    expect(captured.getChangedFilesWithPatch).toHaveLength(1);
     expect(captured.touchedSymbolsOf).toHaveLength(1);
     // Env wins over plugin options, identically for both diff consumers.
-    expect(captured.getChangedFiles[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
+    expect(captured.getChangedFilesWithPatch[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
     expect(captured.touchedSymbolsOf[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
   });
 
@@ -124,7 +124,7 @@ describe('BudgetSession diff env propagation', () => {
     const planned = session.plan(['test/foo.test.ts']);
     expect(planned).not.toBeNull();
 
-    expect(captured.getChangedFiles[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
+    expect(captured.getChangedFilesWithPatch[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
     expect(captured.touchedSymbolsOf[0]).toMatchObject({ base: 'HEAD~1', head: 'HEAD' });
   });
 });

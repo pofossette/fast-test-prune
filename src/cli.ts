@@ -15,9 +15,14 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createResolver, findTsconfigPaths, type ProjectContext } from './adapter/resolver.js';
 import { effectiveBudgetMs } from './adapter/session.js';
-import { getChangedFiles, isTestFile, listTrackedFiles, touchedSymbolsOf } from './core/diff.js';
+import {
+  getChangedFilesWithPatch,
+  isTestFile,
+  snapshotTrackedFiles,
+  touchedSymbolsOf,
+} from './core/diff.js';
 import { formatExplainTrace } from './core/explain.js';
-import { graphFromCache, loadGraphCache, updateGraphCache } from './core/graph.js';
+import { cachedExportsOf, loadGraphCache, updateGraphCache } from './core/graph.js';
 import { planWithinBudget, selectImpactedTests } from './core/selection.js';
 import { durationForMs, loadDurations } from './core/state.js';
 import { parseBudgetMs } from './core/types.js';
@@ -147,8 +152,14 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
   };
 
   const repoRoot = cwd;
-  const tracked = listTrackedFiles(repoRoot);
-  const diff = getChangedFiles(repoRoot, diffOptions);
+  const stateDirAbs = join(repoRoot, DEFAULT_STATE_DIR);
+  const graphCache = loadGraphCache(join(stateDirAbs, 'graph.json'));
+  const trackedSnapshot = snapshotTrackedFiles(repoRoot, graphCache.meta?.tracked);
+  if (trackedSnapshot !== null) {
+    graphCache.meta = { ...graphCache.meta, tracked: trackedSnapshot };
+  }
+  const tracked = trackedSnapshot === null ? null : trackedSnapshot.files;
+  const diff = getChangedFilesWithPatch(repoRoot, diffOptions);
 
   if (tracked === null || diff === null) {
     for (const line of formatExplainTrace({
@@ -169,9 +180,7 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     return 0;
   }
 
-  const stateDirAbs = join(repoRoot, DEFAULT_STATE_DIR);
   const durationStore = loadDurations(join(stateDirAbs, 'durations.json'));
-  const graphCache = loadGraphCache(join(stateDirAbs, 'graph.json'));
 
   const universe = new Set([...tracked.allFiles, ...diff.deleted]);
   const contexts: ProjectContext[] = [
@@ -184,15 +193,20 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     },
   ];
   const resolver = createResolver(repoRoot, contexts, universe);
-  updateGraphCache({
+  const graph = updateGraphCache({
     repoRoot,
     cache: graphCache,
     parseableFiles: tracked.sourceFiles,
     resolve: resolver,
     universe,
   });
-  const graph = graphFromCache(graphCache, universe);
-  const touchedSymbols = touchedSymbolsOf(repoRoot, diffOptions, diff.changed);
+  const touchedSymbols = touchedSymbolsOf(
+    repoRoot,
+    diffOptions,
+    diff.changed,
+    cachedExportsOf(graphCache),
+    diff.patchByFile,
+  );
 
   const selection = selectImpactedTests({
     changedFiles: diff.changed,

@@ -12,8 +12,14 @@ import { cpus } from 'node:os';
 import { join } from 'node:path';
 import type { Vitest } from 'vitest/node';
 
-import { getChangedFiles, isTestFile, listTrackedFiles, touchedSymbolsOf } from '../core/diff.js';
 import {
+  getChangedFilesWithPatch,
+  isTestFile,
+  snapshotTrackedFiles,
+  touchedSymbolsOf,
+} from '../core/diff.js';
+import {
+  cachedExportsOf,
   emptyGraphCache,
   type GraphCache,
   graphFromCache,
@@ -36,7 +42,7 @@ import {
   mergeDurations,
   saveDurations,
 } from '../core/state.js';
-import type { BudgetPlan, Selection } from '../core/types.js';
+import type { BudgetPlan, ImportGraph, Selection } from '../core/types.js';
 import { parseBudgetMs } from '../core/types.js';
 import { createResolver, extractProjectContexts, type ProjectContext } from './resolver.js';
 
@@ -66,6 +72,30 @@ export interface BudgetPluginOptions {
 
 export type BudgetMode = 'off' | 'budget' | 'shadow';
 
+/**
+ * Spec-independent selection inputs, shared between prewarm() and plan().
+ * `selection`/`plan` are null when they still depend on the collected test
+ * files (finalized in plan()); `graph === null` marks the already-final
+ * fail-open and empty-diff branches.
+ */
+interface WarmState {
+  mode: BudgetMode;
+  budgetMs: number | null;
+  projects: ProjectInfo[];
+  contexts: ProjectContext[];
+  durationStore: DurationStore;
+  graphCache: GraphCache;
+  changedFiles: string[];
+  deletedFiles: string[];
+  selection: Selection | null;
+  plan: BudgetPlan | null;
+  universe: Set<string>;
+  graph: ImportGraph | null;
+  touchedSymbols: Map<string, Set<string> | null>;
+  /** Milliseconds spent computing this state (excludes plan() finalize). */
+  durationMs: number;
+}
+
 export interface PlannedSession {
   mode: BudgetMode;
   /** null when inactive (mode 'off' or no budget configured). */
@@ -88,6 +118,26 @@ export interface PlannedSession {
 const DEFAULT_STATE_DIR = '.vitest-budget';
 const DEFAULT_STARTUP_MS = 2_000;
 const DEFAULT_SHADOW_BUDGET_MS = 15_000;
+
+/** Spec-independent selection inputs (see BudgetSession.prewarm). */
+interface WarmState {
+  mode: BudgetMode;
+  budgetMs: number | null;
+  projects: ProjectInfo[];
+  contexts: ProjectContext[];
+  durationStore: DurationStore;
+  graphCache: GraphCache;
+  /** Already-final when graph is null (fail-open / empty-diff branches). */
+  selection: Selection | null;
+  plan: BudgetPlan | null;
+  universe: Set<string>;
+  graph: ImportGraph | null;
+  touchedSymbols: Map<string, Set<string> | null>;
+  changedFiles: string[];
+  deletedFiles: string[];
+  /** Wall time spent computing this warm state. */
+  durationMs: number;
+}
 
 function truthy(value: string | undefined): boolean {
   return value === '1' || value === 'true';
@@ -161,20 +211,36 @@ export class BudgetSession {
   }
 
   /**
-   * Build the plan once. `testFiles` are the repo-relative paths of the
-   * collected test files (from the sequencer's specs, or the reporter's
-   * modules). Returns null when the plugin is inactive.
+   * Spec-independent selection inputs, computed either eagerly (prewarm, at
+   * reporter onInit — before Vitest's glob/pool-spawn contention) or lazily
+   * at the first plan() call. `graph === null` means selection/plan are
+   * already final (fail-open or empty-diff branches); otherwise plan() runs
+   * the cheap spec-dependent select+budget steps on top.
    */
-  plan(testFiles: readonly string[]): PlannedSession | null {
-    if (this.planned !== undefined) return this.planned;
+  private warm: WarmState | null | undefined;
+
+  /**
+   * Prewarm the selection inputs. Called by the reporter's onInit so the git
+   * spawns, cache update and symbol attribution run before Vitest's glob and
+   * worker-fork storm make every syscall slower. Safe no-op when inactive;
+   * any failure defers to the lazy path in plan().
+   */
+  prewarm(): void {
+    if (this.planned !== undefined || this.warm !== undefined) return;
+    if (this.mode() === 'off') return;
+    // extractProjectContexts needs resolved projects; if the host invokes
+    // onInit before they exist, defer to the lazy path.
+    if (this.ctx.projects.length === 0) return;
+    try {
+      this.warm = this.computeWarm();
+    } catch {
+      this.warm = null;
+    }
+  }
+
+  private computeWarm(): WarmState {
     const startedAt = performance.now();
     const mode = this.mode();
-
-    if (mode === 'off') {
-      this.planned = null;
-      return null;
-    }
-
     const repoRoot = this.repoRoot;
     const contexts = extractProjectContexts(this.ctx);
     const projects: ProjectInfo[] = contexts
@@ -188,58 +254,131 @@ export class BudgetSession {
     const budgetMs =
       mode === 'budget' ? this.budgetMs() : (this.budgetMs() ?? DEFAULT_SHADOW_BUDGET_MS);
 
-    const tracked = listTrackedFiles(repoRoot);
-    const diff = getChangedFiles(repoRoot, {
+    const trackedSnapshot = snapshotTrackedFiles(repoRoot, graphCache.meta?.tracked);
+    if (trackedSnapshot !== null) {
+      graphCache.meta = { ...graphCache.meta, tracked: trackedSnapshot };
+    }
+    const tracked = trackedSnapshot === null ? null : trackedSnapshot.files;
+    const diffOptions = {
       staged: this.options.staged,
       base: process.env.VITEST_BUDGET_BASE ?? this.options.base,
       head: process.env.VITEST_BUDGET_HEAD ?? this.options.head,
-    });
+    };
+    const diff = getChangedFilesWithPatch(repoRoot, diffOptions);
 
-    let selection: Selection | null = null;
-    let plan: BudgetPlan | null = null;
-    let universe = new Set<string>();
+    const base: Omit<WarmState, 'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols'> = {
+      mode,
+      budgetMs,
+      projects,
+      contexts,
+      durationStore,
+      graphCache,
+      changedFiles: diff?.changed ?? [],
+      deletedFiles: diff?.deleted ?? [],
+      durationMs: 0,
+    };
 
     if (tracked === null || diff === null) {
       // No git / uncomputable diff → fail open: run everything (no pruning),
       // ordered like the default sequencer.
-      selection = {
-        global: true,
-        globalReasons: ['git diff unavailable'],
-        tests: [],
-        changedFiles: [],
-        unmatchedFiles: [],
-        hints: [],
-      };
-    } else if (diff.changed.length === 0 && diff.deleted.length === 0) {
-      selection = {
-        global: false,
-        globalReasons: [],
-        tests: [],
-        changedFiles: [],
-        unmatchedFiles: [],
-        hints: [],
-      };
-      plan = { run: [], pruned: [], estimatedTotalMs: 0, budgetMs: budgetMs ?? 0 };
-    } else {
-      universe = new Set([...tracked.allFiles, ...diff.deleted]);
-      const resolver = createResolver(repoRoot, contexts, universe);
-      updateGraphCache({
-        repoRoot,
-        cache: graphCache,
-        parseableFiles: tracked.sourceFiles,
-        resolve: resolver,
-        universe,
-      });
-      const graph = graphFromCache(graphCache, universe);
-      const touchedSymbols = touchedSymbolsOf(
-        repoRoot,
-        {
-          staged: this.options.staged,
-          base: process.env.VITEST_BUDGET_BASE ?? this.options.base,
-          head: process.env.VITEST_BUDGET_HEAD ?? this.options.head,
+      return {
+        ...base,
+        selection: {
+          global: true,
+          globalReasons: ['git diff unavailable'],
+          tests: [],
+          changedFiles: [],
+          unmatchedFiles: [],
+          hints: [],
         },
-        diff.changed,
-      );
+        plan: null,
+        universe: new Set(),
+        graph: null,
+        touchedSymbols: new Map(),
+        changedFiles: [],
+        deletedFiles: [],
+        durationMs: performance.now() - startedAt,
+      };
+    }
+    if (diff.changed.length === 0 && diff.deleted.length === 0) {
+      return {
+        ...base,
+        selection: {
+          global: false,
+          globalReasons: [],
+          tests: [],
+          changedFiles: [],
+          unmatchedFiles: [],
+          hints: [],
+        },
+        plan: { run: [], pruned: [], estimatedTotalMs: 0, budgetMs: budgetMs ?? 0 },
+        universe: new Set(),
+        graph: null,
+        touchedSymbols: new Map(),
+        changedFiles: [],
+        deletedFiles: [],
+        durationMs: performance.now() - startedAt,
+      };
+    }
+
+    const universe = new Set([...tracked.allFiles, ...diff.deleted]);
+    const resolver = createResolver(repoRoot, contexts, universe);
+    // updateGraphCache returns the in-memory reverse graph — no second
+    // graphFromCache pass needed.
+    const graph = updateGraphCache({
+      repoRoot,
+      cache: graphCache,
+      parseableFiles: tracked.sourceFiles,
+      resolve: resolver,
+      universe,
+    });
+    const touchedSymbols = touchedSymbolsOf(
+      repoRoot,
+      diffOptions,
+      diff.changed,
+      cachedExportsOf(graphCache),
+      diff.patchByFile,
+    );
+    return {
+      ...base,
+      // Finalized in plan() once the collected test files are known.
+      selection: null,
+      plan: null,
+      universe,
+      graph,
+      touchedSymbols,
+      changedFiles: diff.changed,
+      deletedFiles: diff.deleted,
+      durationMs: performance.now() - startedAt,
+    };
+  }
+
+  /**
+   * Build the plan once. `testFiles` are the repo-relative paths of the
+   * collected test files (from the sequencer's specs, or the reporter's
+   * modules). Returns null when the plugin is inactive.
+   */
+  plan(testFiles: readonly string[]): PlannedSession | null {
+    if (this.planned !== undefined) return this.planned;
+    const mode = this.mode();
+
+    if (mode === 'off') {
+      this.planned = null;
+      return null;
+    }
+
+    const finalizeStart = performance.now();
+    let warm = this.warm;
+    if (warm === undefined || warm === null || warm.mode !== mode) {
+      warm = this.computeWarm();
+    }
+    const { budgetMs, durationStore, graphCache, universe, projects, contexts } = warm;
+
+    let selection = warm.selection;
+    let plan = warm.plan;
+    if (warm.graph !== null) {
+      const diffChanged = warm.changedFiles;
+      const diffDeleted = warm.deletedFiles;
       const allTestFiles = testFiles.filter(isTestFile);
       const collectOptions: SelectImpactedTestsInput['collectOptions'] = {};
       if (this.options.maxHops !== undefined) collectOptions.maxHops = this.options.maxHops;
@@ -250,24 +389,24 @@ export class BudgetSession {
         collectOptions.fanOutNeighborCap = this.options.fanOutNeighborCap;
       }
       selection = selectImpactedTests({
-        changedFiles: diff.changed,
+        changedFiles: diffChanged,
         allTestFiles,
-        graph,
-        touchedSymbols,
-        extraGraphCandidates: diff.deleted.filter((f) => !isTestFile(f)),
+        graph: warm.graph,
+        touchedSymbols: warm.touchedSymbols,
+        extraGraphCandidates: diffDeleted.filter((f) => !isTestFile(f)),
         projects,
         rules: this.options.rules,
         collectOptions,
       });
       // Deleted files report alongside changed ones (they recall via
       // surviving importers).
-      selection.changedFiles = [...diff.changed, ...diff.deleted];
+      selection.changedFiles = [...diffChanged, ...diffDeleted];
 
       if (!selection.global) {
         const budget = effectiveBudgetMs(budgetMs ?? 0, this.options);
         plan = planWithinBudget(
           selection,
-          (file) => durationForMs(durationStore, file, fileBytes(repoRoot, file)),
+          (file) => durationForMs(durationStore, file, fileBytes(this.repoRoot, file)),
           budget,
         );
       }
@@ -276,14 +415,14 @@ export class BudgetSession {
     this.planned = {
       mode,
       budgetMs,
-      repoRoot,
+      repoRoot: this.repoRoot,
       stateDir: this.stateDir,
       projects,
       contexts,
       explain: this.explainEnabled(),
       selection,
       plan,
-      selectionDurationMs: Math.round(performance.now() - startedAt),
+      selectionDurationMs: Math.round(warm.durationMs + (performance.now() - finalizeStart)),
       durationStore,
       graphCache,
       universe,

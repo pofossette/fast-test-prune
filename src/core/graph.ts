@@ -16,7 +16,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
-
+import type { TrackedFilesSnapshot } from './diff.js';
 import { parseModule } from './parser.js';
 import type { EdgeKind, ImportGraph, RepoPath, ReverseEdge } from './types.js';
 
@@ -120,12 +120,27 @@ interface CachedFile {
   mtimeMs: number;
   size: number;
   edges: CachedEdge[];
+  /**
+   * Exported symbol names of this file at parse time. Lets the selector
+   * attribute touched symbols without re-parsing unchanged files. Absent in
+   * entries written by older plugin versions or runtime-edge-only entries —
+   * callers fall back to parsing the file.
+   */
+  exports?: string[];
 }
 
 export interface GraphCache {
   version: 1;
   /** Repo-relative file → parse metadata and forward (outgoing) edges. */
   files: Record<string, CachedFile>;
+  /** Cross-run memoization unrelated to individual file entries. */
+  meta?: {
+    /**
+     * Tracked-file list snapshot keyed by `.git/index` fingerprint — lets a
+     * warm run skip the `git ls-files` spawn. See `snapshotTrackedFiles`.
+     */
+    tracked?: TrackedFilesSnapshot;
+  };
 }
 
 export function emptyGraphCache(): GraphCache {
@@ -171,7 +186,10 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
   const parseSet = new Set(options.parseableFiles);
 
   for (const [file, entry] of Object.entries(cache.files)) {
-    entry.edges = entry.edges.filter((e) => !(e.runtime && !universe.has(e.target)));
+    // Most entries have no runtime edges; skip the filter allocation then.
+    if (entry.edges.some((e) => e.runtime)) {
+      entry.edges = entry.edges.filter((e) => !(e.runtime && !universe.has(e.target)));
+    }
     if (!parseSet.has(file) && entry.edges.every((e) => e.runtime)) {
       // File left the parse set entirely; drop unless a deleted virtual node.
       if (!universe.has(file)) delete cache.files[file];
@@ -182,40 +200,75 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
     if (!PARSEABLE_RE.test(file)) continue;
     let mtimeMs = 0;
     let size = 0;
-    let content: string | undefined;
     try {
       const stat = statSync(join(repoRoot, file));
       mtimeMs = stat.mtimeMs;
       size = stat.size;
-      content = readFileSync(join(repoRoot, file), 'utf8');
     } catch {
       // Deleted/unreadable: keep the cached entry (virtual node semantics).
       continue;
     }
     const cached = cache.files[file];
-    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) continue;
+    // Fast path: stat only. Reading every source file on a warm cache
+    // dominates selection time on large repos. Entries without export data
+    // (written by older versions) re-parse once and stay warm afterwards.
+    if (
+      cached &&
+      cached.mtimeMs === mtimeMs &&
+      cached.size === size &&
+      cached.exports !== undefined
+    )
+      continue;
+
+    let content: string;
+    try {
+      content = readFileSync(join(repoRoot, file), 'utf8');
+    } catch {
+      continue;
+    }
 
     const edges: CachedEdge[] = [];
-    for (const parsed of parseModule(content, file).imports) {
-      const resolved = options.resolve(file, parsed.specifier);
+    const parsed = parseModule(content, file);
+    for (const parsedImport of parsed.imports) {
+      const resolved = options.resolve(file, parsedImport.specifier);
       if (!resolved || resolved === file || !universe.has(resolved)) continue;
       const edge: CachedEdge = {
         target: resolved,
-        names: parsed.names,
-        kind: parsed.kind,
+        names: parsedImport.names,
+        kind: parsedImport.kind,
       };
-      if (parsed.reexports !== undefined) edge.reexports = parsed.reexports;
+      if (parsedImport.reexports !== undefined) edge.reexports = parsedImport.reexports;
       edges.push(edge);
     }
     cache.files[file] = {
       mtimeMs,
       size,
+      exports: [...parsed.exports],
       // Runtime edges survive re-parsing; they come from observation.
       edges: [...edges, ...(cached?.edges.filter((e) => e.runtime) ?? [])],
     };
   }
 
   return graphFromCache(cache, universe);
+}
+
+/**
+ * Exported-symbol lookup backed by the graph cache (populated by
+ * `updateGraphCache`). Returns undefined for files the cache has no export
+ * data for — callers should fall back to parsing the file from disk.
+ * Results are memoized; safe to call per changed file.
+ */
+export function cachedExportsOf(
+  cache: GraphCache,
+): (file: string) => ReadonlySet<string> | undefined {
+  const memo = new Map<string, ReadonlySet<string> | undefined>();
+  return (file) => {
+    if (!memo.has(file)) {
+      const exports = cache.files[file]?.exports;
+      memo.set(file, exports === undefined ? undefined : new Set(exports));
+    }
+    return memo.get(file);
+  };
 }
 
 /** Build the in-memory reverse graph from cache entries. */

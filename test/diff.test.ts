@@ -7,9 +7,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   getChangedFiles,
+  getChangedFilesWithPatch,
   isTestFile,
   parseNameStatusDiff,
+  parsePatchDiff,
   parsePrePushStdin,
+  snapshotTrackedFiles,
   touchedSymbolsOf,
 } from '../src/core/diff.js';
 import { parseBudgetMs } from '../src/core/types.js';
@@ -34,6 +37,109 @@ describe('parseNameStatusDiff', () => {
       changed: ['src/a.ts'],
       deleted: [],
     });
+  });
+});
+
+describe('parsePatchDiff', () => {
+  it('parses modified, added, deleted and renamed blocks', () => {
+    const patch = [
+      'diff --git a/src/m.ts b/src/m.ts',
+      'index 111..222 100644',
+      '--- a/src/m.ts',
+      '+++ b/src/m.ts',
+      '@@ -1 +1 @@ export const m = 1;',
+      '-export const m = 1;',
+      '+export const m = 2;',
+      'diff --git a/src/new.ts b/src/new.ts',
+      'new file mode 100644',
+      'index 000..333',
+      '--- /dev/null',
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1 @@',
+      '+export const n = 1;',
+      'diff --git a/src/gone.ts b/src/gone.ts',
+      'deleted file mode 100644',
+      'index 444..000',
+      '--- a/src/gone.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-export const g = 1;',
+      'diff --git a/src/old.ts b/src/renamed.ts',
+      'similarity index 90%',
+      'rename from src/old.ts',
+      'rename to src/renamed.ts',
+      'index 555..666 100644',
+      '--- a/src/old.ts',
+      '+++ b/src/renamed.ts',
+      '@@ -1 +1 @@ export const r = 1;',
+      '-export const r = 1;',
+      '+export const r = 2;',
+      '',
+    ].join('\n');
+    const parsed = parsePatchDiff(patch);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.changed.sort()).toEqual(['src/m.ts', 'src/new.ts', 'src/renamed.ts']);
+    expect(parsed!.deleted.sort()).toEqual(['src/gone.ts', 'src/old.ts']);
+    // Patch text excludes the diff --git header but keeps the hunks.
+    expect(parsed!.patchByFile.get('src/m.ts')).toContain('@@ -1 +1 @@');
+    expect(parsed!.patchByFile.get('src/m.ts')).not.toContain('diff --git');
+    expect(parsed!.patchByFile.get('src/new.ts')).toContain('+export const n = 1;');
+    expect(parsed!.patchByFile.get('src/renamed.ts')).toContain('+export const r = 2;');
+    // Deleted files carry no patch (nothing on disk to attribute).
+    expect(parsed!.patchByFile.has('src/gone.ts')).toBe(false);
+  });
+
+  it('handles pure renames (no hunks) and empty diffs', () => {
+    const parsed = parsePatchDiff(
+      [
+        'diff --git a/src/old.ts b/src/new.ts',
+        'similarity index 100%',
+        'rename from src/old.ts',
+        'rename to src/new.ts',
+        '',
+      ].join('\n'),
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed!.changed).toEqual(['src/new.ts']);
+    expect(parsed!.deleted).toEqual(['src/old.ts']);
+    expect(parsed!.patchByFile.size).toBe(0);
+
+    expect(parsePatchDiff('')).toEqual({ changed: [], deleted: [], patchByFile: new Map() });
+  });
+
+  it('returns null for quoted paths and binary blocks (caller falls back)', () => {
+    expect(
+      parsePatchDiff(
+        [
+          'diff --git "a/weird \\"quoted\\".ts" "b/weird \\"quoted\\".ts"',
+          'index 111..222 100644',
+          '--- "a/weird \\"quoted\\".ts"',
+          '+++ "b/weird \\"quoted\\".ts"',
+          '@@ -1 +1 @@',
+          '-x',
+          '+y',
+          '',
+        ].join('\n'),
+      ),
+    ).toBeNull();
+    expect(
+      parsePatchDiff(
+        [
+          'diff --git a/assets/logo.png b/assets/logo.png',
+          'index 111..222 100644',
+          'Binary files a/assets/logo.png and b/assets/logo.png differ',
+          '',
+        ].join('\n'),
+      ),
+    ).toBeNull();
+    // Mode-only change (no ---/+++ lines): rare, take the robust fallback.
+    expect(
+      parsePatchDiff(
+        ['diff --git a/src/mode.ts b/src/mode.ts', 'old mode 100644', 'new mode 100755', ''].join(
+          '\n',
+        ),
+      ),
+    ).toBeNull();
   });
 });
 
@@ -160,6 +266,63 @@ describe('getChangedFiles / touchedSymbolsOf (real git repo)', () => {
     writeFileSync(join(repo, 'sym.ts'), after);
     const touched = touchedSymbolsOf(repo, {}, ['sym.ts']);
     expect(touched.get('sym.ts')).toEqual(new Set(['a']));
+  });
+
+  it('uses cached exports when supplied, sparing the re-parse', () => {
+    // sym.ts is still dirty from the previous test (a: 1 → 42).
+    const seen: string[] = [];
+    const exportsOf = (file: string) => {
+      seen.push(file);
+      return new Set(['a', 'z']);
+    };
+    const touched = touchedSymbolsOf(repo, {}, ['sym.ts'], exportsOf);
+    expect(seen).toEqual(['sym.ts']);
+    expect(touched.get('sym.ts')).toEqual(new Set(['a']));
+    // A cache miss falls back to parsing the file from disk.
+    const fallback = touchedSymbolsOf(repo, {}, ['sym.ts'], () => undefined);
+    expect(fallback.get('sym.ts')).toEqual(new Set(['a']));
+  });
+
+  it('reuses the tracked-file snapshot while .git/index is unchanged', () => {
+    const first = snapshotTrackedFiles(repo, undefined);
+    expect(first).not.toBeNull();
+    expect(first!.files.allFiles.length).toBeGreaterThan(0);
+    const second = snapshotTrackedFiles(repo, first!);
+    expect(second).toBe(first); // same reference: no git spawn
+    // Staging a file rewrites the index → snapshot refreshes.
+    writeFileSync(join(repo, 'staged.ts'), 'export const s = 1;\n');
+    git(['add', 'staged.ts']);
+    const third = snapshotTrackedFiles(repo, first!);
+    expect(third).not.toBe(first);
+    expect(third!.files.allFiles).toContain('staged.ts');
+  });
+
+  it('getChangedFilesWithPatch matches getChangedFiles and feeds touchedSymbolsOf', () => {
+    // sym.ts is still dirty from the symbol tests (a: 1 → 42).
+    const withPatch = getChangedFilesWithPatch(repo, {});
+    const basic = getChangedFiles(repo, {});
+    expect(withPatch).not.toBeNull();
+    expect(withPatch!.changed.sort()).toEqual(basic!.changed.sort());
+    expect(withPatch!.deleted.sort()).toEqual(basic!.deleted.sort());
+    expect(withPatch!.patchByFile.size).toBeGreaterThan(0);
+    const touched = touchedSymbolsOf(
+      repo,
+      {},
+      withPatch!.changed,
+      undefined,
+      withPatch!.patchByFile,
+    );
+    expect(touched.get('sym.ts')).toEqual(new Set(['a']));
+  });
+
+  it('getChangedFilesWithPatch covers deletions in base...head ranges', () => {
+    const base = git(['rev-parse', 'HEAD~2']).trim();
+    const head = git(['rev-parse', 'HEAD']).trim();
+    const withPatch = getChangedFilesWithPatch(repo, { base, head });
+    const basic = getChangedFiles(repo, { base, head });
+    expect(withPatch!.changed.sort()).toEqual(basic!.changed.sort());
+    expect(withPatch!.deleted.sort()).toEqual(basic!.deleted.sort());
+    expect(withPatch!.deleted).toContain('b.ts');
   });
 
   it('returns null for a non-git directory', () => {

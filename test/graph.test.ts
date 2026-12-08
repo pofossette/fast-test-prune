@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   buildImportGraph,
+  cachedExportsOf,
   collectDependents,
   createRelativeResolver,
   emptyGraphCache,
@@ -213,6 +214,27 @@ describe('incremental cache', () => {
     });
     expect(cache.files['cache/a.ts']?.edges).toHaveLength(2);
     expect(cache.files['cache/a.ts']?.mtimeMs).not.toBe(mtimeBefore);
+  });
+
+  it('caches exported symbols and backfills entries missing them', () => {
+    write('exp/a.ts', 'export const a = 1;\nexport const z = 2;');
+    const files = ['exp/a.ts'];
+    const universe = new Set(files);
+    const resolve = createRelativeResolver(universe);
+    const cache = emptyGraphCache();
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+
+    expect(cache.files['exp/a.ts']?.exports).toEqual(['a', 'z']);
+    const exportsOf = cachedExportsOf(cache);
+    expect(exportsOf('exp/a.ts')).toEqual(new Set(['a', 'z']));
+    expect(exportsOf('exp/missing.ts')).toBeUndefined();
+
+    // Entries written by older versions lack exports: they re-parse once
+    // (even with matching mtime/size) and stay warm afterwards.
+    const entry = cache.files['exp/a.ts']!;
+    delete entry.exports;
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+    expect(cache.files['exp/a.ts']?.exports).toEqual(['a', 'z']);
   });
 
   it('runtime edges survive re-parsing and load/save round-trip', () => {
