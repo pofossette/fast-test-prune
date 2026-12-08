@@ -415,6 +415,94 @@ describe('BudgetSequencer + BudgetReporter', () => {
     expect(record.shadowRecall).toBe(1);
   });
 
+  it('reporter pins failed test files and unpins them once they pass', () => {
+    process.env.VITEST_BUDGET = '5s';
+    const pinnedPath = join(repo, '.fast-test-prune', 'pinned.json');
+    const readPinned = (): string[] =>
+      (JSON.parse(readFileSync(pinnedPath, 'utf8')) as { pinned: string[] }).pinned;
+
+    // Run 1: foo fails, bar passes → foo is pinned.
+    const ctx1 = fakeCtx();
+    const reporter1 = new BudgetReporter();
+    reporter1.onInit(ctx1);
+    const failing = createTestModuleDouble({
+      moduleId: join(repo, 'test/foo.test.ts'),
+      durationMs: 100,
+      ok: false,
+    });
+    const passing = createTestModuleDouble({
+      moduleId: join(repo, 'test/bar.test.ts'),
+      durationMs: 100,
+    });
+    reporter1.onTestRunStart();
+    reporter1.onTestModuleStart(failing);
+    reporter1.onTestModuleEnd(failing);
+    reporter1.onTestModuleStart(passing);
+    reporter1.onTestModuleEnd(passing);
+    reporter1.onTestRunEnd([failing, passing]);
+    expect(readPinned()).toEqual(['test/foo.test.ts']);
+
+    // Run 2: foo passes now → the pin is removed.
+    const ctx2 = fakeCtx();
+    const reporter2 = new BudgetReporter();
+    reporter2.onInit(ctx2);
+    const fixed = createTestModuleDouble({
+      moduleId: join(repo, 'test/foo.test.ts'),
+      durationMs: 100,
+    });
+    reporter2.onTestRunStart();
+    reporter2.onTestModuleStart(fixed);
+    reporter2.onTestModuleEnd(fixed);
+    reporter2.onTestRunEnd([fixed]);
+    expect(readPinned()).toEqual([]);
+  });
+
+  it('prunes pins whose test file was deleted', () => {
+    process.env.VITEST_BUDGET = '5s';
+    // Seed a pin for a file that no longer exists on disk.
+    mkdirSync(join(repo, '.fast-test-prune'), { recursive: true });
+    writeFileSync(
+      join(repo, '.fast-test-prune', 'pinned.json'),
+      JSON.stringify({ version: 1, updatedAt: '', pinned: ['test/deleted.test.ts'] }),
+    );
+    const ctx = fakeCtx();
+    const reporter = new BudgetReporter();
+    reporter.onInit(ctx);
+    const mod = createTestModuleDouble({
+      moduleId: join(repo, 'test/foo.test.ts'),
+      durationMs: 100,
+    });
+    reporter.onTestRunStart();
+    reporter.onTestModuleStart(mod);
+    reporter.onTestModuleEnd(mod);
+    reporter.onTestRunEnd([mod]);
+    const pinned = JSON.parse(
+      readFileSync(join(repo, '.fast-test-prune', 'pinned.json'), 'utf8'),
+    ) as { pinned: string[] };
+    expect(pinned.pinned).toEqual([]);
+  });
+
+  it('pinned tests run mandatory even when nothing changed', async () => {
+    process.env.VITEST_BUDGET = '5s';
+    // Commit everything so the diff is empty, then pin bar.test.ts.
+    git(['add', '.']);
+    git(['commit', '--quiet', '-m', 'fix']);
+    mkdirSync(join(repo, '.fast-test-prune'), { recursive: true });
+    writeFileSync(
+      join(repo, '.fast-test-prune', 'pinned.json'),
+      JSON.stringify({ version: 1, updatedAt: '', pinned: ['test/bar.test.ts'] }),
+    );
+    const ctx = fakeCtx();
+    const sequencer = new BudgetSequencer(ctx);
+    const specs = [
+      fakeSpec('test/foo.test.ts'),
+      fakeSpec('test/bar.test.ts'),
+      fakeSpec('test/unrelated.test.ts'),
+    ];
+    const sorted = await sequencer.sort(specs);
+    expect(sorted.map((s) => s.moduleId)).toEqual([join(repo, 'test/bar.test.ts')]);
+  });
+
   it('budget mode stats record captures selection counts', () => {
     process.env.VITEST_BUDGET = '5s';
     const ctx = fakeCtx();

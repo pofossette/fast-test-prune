@@ -47,6 +47,11 @@ export interface ParsedModule {
    * weak `path-literal` edge candidates for test files.
    */
   pathLiterals: string[];
+  /**
+   * Self-declared `// @prune-watch <glob...>` annotations from the file
+   * header (see `extractWatchGlobs`).
+   */
+  watchGlobs: string[];
 }
 
 /**
@@ -92,6 +97,65 @@ function isPathLiteral(value: string): boolean {
   if (value.length < 3 || value.length > 200) return false;
   if (value.includes('://') || /\s/.test(value)) return false;
   return value.startsWith('./') || value.startsWith('../') || value.includes('/');
+}
+
+// ── `// @prune-watch` header annotations ──────────────────────────────
+
+const PRUNE_WATCH_MARKER = '@prune-watch';
+
+/**
+ * Extract self-declared `// @prune-watch <glob...>` annotations from the file
+ * header: the run of line/block comments (and blank lines) at the very top of
+ * the file, before the first statement. Globs are space- or comma-separated,
+ * may span multiple annotation lines, and are deduplicated in first-seen
+ * order. Extraction is purely textual (no AST), so it works even on files the
+ * parser cannot handle. Kept algorithm-identical to the Rust port
+ * (`extract_watch_globs` in crates/fast-test-prune-core/src/parser.rs).
+ */
+export function extractWatchGlobs(content: string): string[] {
+  const globs: string[] = [];
+  const seen = new Set<string>();
+  const collect = (body: string): void => {
+    let rest = body.trimStart();
+    // JSDoc-style block continuation lines start with '*'.
+    if (rest.startsWith('*')) rest = rest.slice(1).trimStart();
+    for (const segment of rest.split(PRUNE_WATCH_MARKER).slice(1)) {
+      for (const token of segment.split(/[\s,]+/)) {
+        if (token !== '' && !seen.has(token)) {
+          seen.add(token);
+          globs.push(token);
+        }
+      }
+    }
+  };
+
+  const lines = content.split('\n');
+  let inBlock = false;
+  const start = lines[0]?.startsWith('#!') ? 1 : 0;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (inBlock) {
+      const end = line.indexOf('*/');
+      collect(end === -1 ? line : line.slice(0, end));
+      if (end !== -1) inBlock = false;
+      continue;
+    }
+    if (line === '') continue;
+    if (line.startsWith('//')) {
+      collect(line.slice(2));
+      continue;
+    }
+    if (line.startsWith('/*')) {
+      const rest = line.slice(2);
+      const end = rest.indexOf('*/');
+      collect(end === -1 ? rest : rest.slice(0, end));
+      if (end === -1) inBlock = true;
+      continue;
+    }
+    // First non-comment, non-blank line ends the header.
+    break;
+  }
+  return globs;
 }
 
 function parseProgram(content: string, filename: string): Program | null {
@@ -171,13 +235,16 @@ function collectDeclarationNames(declaration: Declaration, out: Set<string>): vo
 export function parseModule(content: string, filename = 'module.ts'): ParsedModule {
   const imports: ParsedImport[] = [];
   const exports = new Set<string>();
+  // Header annotations are extracted textually, independent of the AST, so
+  // even an unparsable file keeps its self-declared watch globs.
+  const watchGlobs = extractWatchGlobs(content);
 
   const program = parseProgram(content, filename);
   if (program === null) {
     // Unparsable file: no edges. Callers fail open (treat changed files as
     // fully-touched), so dropping edges here is safe — it only affects the
     // recall of *other* files' changes via this module.
-    return { imports: [], exports: new Set(), pathLiterals: [] };
+    return { imports: [], exports: new Set(), pathLiterals: [], watchGlobs };
   }
 
   for (const stmt of program.body) {
@@ -288,7 +355,7 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
   const specifiers = new Set(imports.map((i) => i.specifier));
   const pathLiterals = [...literals].filter((literal) => !specifiers.has(literal));
 
-  return { imports, exports, pathLiterals };
+  return { imports, exports, pathLiterals, watchGlobs };
 }
 
 /** Names a module exports; 'default' included when it has a default export. */

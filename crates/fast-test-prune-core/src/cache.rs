@@ -25,7 +25,7 @@ use crate::parser::parse_module;
 use crate::selection::is_parseable;
 use crate::types::{EdgeKind, Names};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// Bincode-safe edge name representation (see the module doc comment).
 fn names_to_parts(names: &Names) -> (bool, Vec<String>) {
@@ -70,6 +70,9 @@ pub struct CachedFile {
     /// Path-like string literals (weak `path-literal` edge candidates).
     #[serde(default)]
     pub path_literals: Vec<String>,
+    /// Self-declared `// @prune-watch` globs extracted from the file header.
+    #[serde(default)]
+    pub watch_globs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -127,6 +130,8 @@ pub struct ParsedFileOutput {
     pub edges: Vec<ParsedEdgeOutput>,
     pub exports: Vec<String>,
     pub path_literals: Vec<String>,
+    /// Self-declared `// @prune-watch` globs extracted from the file header.
+    pub watch_globs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -197,7 +202,7 @@ pub fn update_graph_cache(
     // Parallel read + parse of the dirty files.
     let parsed: Vec<(
         &String,
-        Option<(u64, u64, Vec<CachedEdge>, Vec<String>, Vec<String>)>,
+        Option<(u64, u64, Vec<CachedEdge>, Vec<String>, Vec<String>, Vec<String>)>,
     )> = dirty
         .par_iter()
         .map(|file| {
@@ -227,6 +232,7 @@ pub fn update_graph_cache(
                     edges,
                     module.exports,
                     module.path_literals,
+                    module.watch_globs,
                 ))
             })();
             (*file, result)
@@ -235,7 +241,7 @@ pub fn update_graph_cache(
 
     let mut reparsed_files = 0usize;
     for (file, result) in parsed {
-        if let Some((mtime_ns, size, edges, exports, path_literals)) = result {
+        if let Some((mtime_ns, size, edges, exports, path_literals, watch_globs)) = result {
             cache.files.insert(
                 file.clone(),
                 CachedFile {
@@ -244,6 +250,7 @@ pub fn update_graph_cache(
                     edges,
                     exports,
                     path_literals,
+                    watch_globs,
                 },
             );
             reparsed_files += 1;
@@ -271,6 +278,7 @@ pub fn update_graph_cache(
                         .collect(),
                     exports: entry.exports.clone(),
                     path_literals: entry.path_literals.clone(),
+                    watch_globs: entry.watch_globs.clone(),
                 })
         })
         .collect();

@@ -79,6 +79,68 @@ export function mergeDurations(store: DurationStore, observed: Record<string, nu
   }
 }
 
+// ── Last-failure pinning (pinned.json) ────────────────────────────────
+
+export interface PinnedTestStore {
+  version: 1;
+  updatedAt: string;
+  /** Repo-relative test files pinned by their last failure (sorted). */
+  pinned: string[];
+}
+
+/**
+ * Load the pinned test files, or an empty list when the file is missing or
+ * corrupt (pinning is a convenience cache — losing it must never fail a run).
+ */
+export function loadPinnedTests(path: string): string[] {
+  try {
+    if (!existsSync(path)) return [];
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<PinnedTestStore>;
+    if (parsed.version !== 1 || !Array.isArray(parsed.pinned)) return [];
+    return parsed.pinned.filter((file): file is string => typeof file === 'string' && file !== '');
+  } catch {
+    return [];
+  }
+}
+
+export function savePinnedTests(path: string, pinned: readonly string[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const store: PinnedTestStore = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    pinned: [...pinned],
+  };
+  writeFileSync(path, `${JSON.stringify(store, null, 2)}\n`, 'utf8');
+}
+
+/**
+ * Reconcile the pinned set after a run: newly failed files are pinned, files
+ * that ran and passed are unpinned, and (when `exists` is given) pins whose
+ * file vanished from disk are pruned. Returns the new set, sorted.
+ */
+export function updatePinnedTests(
+  pinned: readonly string[],
+  update: {
+    /** Test files that failed this run. */
+    failed: readonly string[];
+    /** Test files that ran and passed this run. */
+    passed: readonly string[];
+    /** Existence check used to prune pins of deleted files. */
+    exists?: (file: string) => boolean;
+  },
+): string[] {
+  const failed = new Set(update.failed);
+  const passed = new Set(update.passed);
+  const next = new Set<string>();
+  for (const file of pinned) {
+    if (failed.has(file) || passed.has(file)) continue;
+    if (update.exists !== undefined && !update.exists(file)) continue;
+    next.add(file);
+  }
+  for (const file of failed) next.add(file);
+  return [...next].sort();
+}
+
 // ── Stats & shadow reconciliation ─────────────────────────────────────
 
 export interface StatsRecord {

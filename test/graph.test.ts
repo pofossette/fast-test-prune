@@ -15,6 +15,7 @@ import {
   mergeRuntimeEdges,
   saveGraphCache,
   updateGraphCache,
+  watchGlobsFromCache,
 } from '../src/core/graph.js';
 
 let repo: string;
@@ -360,6 +361,29 @@ describe('incremental cache', () => {
     delete entry.exports;
     updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
     expect(cache.files['exp/a.ts']?.exports).toEqual(['a', 'z']);
+  });
+
+  it('caches @prune-watch globs and backfills entries missing them', () => {
+    write('watch/watched.test.ts', '// @prune-watch docs/** AGENTS.md\nexport const w = 1;');
+    write('watch/plain.ts', 'export const p = 1;');
+    const files = ['watch/watched.test.ts', 'watch/plain.ts'];
+    const universe = new Set(files);
+    const resolve = createRelativeResolver(universe);
+    const cache = emptyGraphCache();
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+
+    expect(cache.files['watch/watched.test.ts']?.watchGlobs).toEqual(['docs/**', 'AGENTS.md']);
+    expect(cache.files['watch/plain.ts']?.watchGlobs).toEqual([]);
+    expect(watchGlobsFromCache(cache)).toEqual(
+      new Map([['watch/watched.test.ts', ['docs/**', 'AGENTS.md']]]),
+    );
+
+    // Entries written by older versions lack watchGlobs: they re-parse once
+    // (even with matching mtime/size) and stay warm afterwards.
+    const entry = cache.files['watch/watched.test.ts']!;
+    delete entry.watchGlobs;
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+    expect(cache.files['watch/watched.test.ts']?.watchGlobs).toEqual(['docs/**', 'AGENTS.md']);
   });
 
   it('runtime edges survive re-parsing and load/save round-trip', () => {

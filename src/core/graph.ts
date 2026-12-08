@@ -176,6 +176,12 @@ interface CachedFile {
    * callers fall back to parsing the file.
    */
   exports?: string[];
+  /**
+   * Self-declared `// @prune-watch` globs extracted from the file header at
+   * parse time (empty when absent). Absent in entries written by older
+   * plugin versions — those re-parse once and stay warm afterwards.
+   */
+  watchGlobs?: string[];
 }
 
 export interface GraphCache {
@@ -265,7 +271,8 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
       cached &&
       cached.mtimeMs === mtimeMs &&
       cached.size === size &&
-      cached.exports !== undefined
+      cached.exports !== undefined &&
+      cached.watchGlobs !== undefined
     )
       continue;
 
@@ -303,6 +310,7 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
       mtimeMs,
       size,
       exports: [...parsed.exports],
+      watchGlobs: parsed.watchGlobs,
       // Runtime edges survive re-parsing; they come from observation.
       edges: [...edges, ...(cached?.edges.filter((e) => e.runtime) ?? [])],
     };
@@ -328,6 +336,21 @@ export function cachedExportsOf(
     }
     return memo.get(file);
   };
+}
+
+/**
+ * Self-declared `// @prune-watch` globs per file, read from the graph cache
+ * (populated by `updateGraphCache`). Only files with at least one glob are
+ * included.
+ */
+export function watchGlobsFromCache(cache: GraphCache): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [file, entry] of Object.entries(cache.files)) {
+    if (entry.watchGlobs !== undefined && entry.watchGlobs.length > 0) {
+      out.set(file, entry.watchGlobs);
+    }
+  }
+  return out;
 }
 
 /** Build the in-memory reverse graph from cache entries. */

@@ -47,6 +47,10 @@ export interface NativePlanSelectionInput {
   extraGraphCandidates: string[];
   /** Capped git co-change edges: changed file → confidence-ranked targets. */
   coChange: Record<string, CoChangeTarget[]>;
+  /** Last-failure pinned test files (mandatory recall). */
+  pinnedTests: string[];
+  /** Test file → self-declared `// @prune-watch` globs. */
+  watchGlobs: Record<string, string[]>;
   projects: { name: string; prefix: string }[];
   ruleDecisions: NativeRuleDecision[];
   collectOptions: {
@@ -62,6 +66,8 @@ export interface NativePlanSelectionInput {
     runtimeOnly?: boolean;
     pathLiteral?: boolean;
     coChange?: boolean;
+    pinned?: boolean;
+    pruneWatch?: boolean;
   };
   weights: {
     changedTest?: number;
@@ -74,6 +80,8 @@ export interface NativePlanSelectionInput {
     runtimeOnly?: number;
     pathLiteral?: number;
     coChange?: number;
+    pinned?: number;
+    pruneWatch?: number;
   };
   fusion: { mode?: string; secondChannelFactor?: number };
 }
@@ -121,6 +129,8 @@ export interface NativeParsedModule {
   imports: NativeParsedImport[];
   exports: string[];
   pathLiterals: string[];
+  /** Self-declared `// @prune-watch` globs from the file header. */
+  watchGlobs: string[];
 }
 
 export interface NativeParsedFile {
@@ -128,6 +138,8 @@ export interface NativeParsedFile {
   edges: (NativeParsedImport & { specifier: string })[];
   exports: string[];
   pathLiterals: string[];
+  /** Self-declared `// @prune-watch` globs from the file header. */
+  watchGlobs: string[];
 }
 
 export interface NativeGraphParseOutput {

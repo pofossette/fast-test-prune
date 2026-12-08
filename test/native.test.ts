@@ -194,6 +194,33 @@ describe('native parity: selectImpactedTests', () => {
       );
     }
   });
+
+  nativeIt('last-failure pinning and @prune-watch recall match', () => {
+    const pinnedAndWatch: Pick<SelectImpactedTestsInput, 'pinnedTests' | 'watchGlobs'> = {
+      pinnedTests: ['packages/foo/test/other.test.ts', 'packages/foo/test/gone.test.ts'],
+      watchGlobs: new Map([
+        ['packages/other/test/bar.test.ts', ['packages/foo/**']],
+        ['apps/web/test/widget.test.ts', ['README.md']],
+      ]),
+    };
+    for (const overrides of [
+      {},
+      { channels: { pinned: false } },
+      { channels: { pruneWatch: false } },
+      { channels: { pinned: false, pruneWatch: false } },
+      { weights: { pinned: 42, pruneWatch: 55 } },
+      { fusion: { mode: 'sum' as const } },
+    ]) {
+      const input: SelectImpactedTestsInput = {
+        ...baseInput(),
+        ...pinnedAndWatch,
+        ...overrides,
+      };
+      expect(normalizeSelection(selectImpactedTestsNative(input))).toEqual(
+        normalizeSelection(selectImpactedTests(input)),
+      );
+    }
+  });
 });
 
 describe('native parity: planWithinBudget', () => {
@@ -253,6 +280,11 @@ describe('native parity: parseModule', () => {
       'literals.test.ts',
       "const p = '../src/util';\nconst q = 'packages/x/src/y';\nconst s = 'no path here';\nimport { z } from './mod';",
     ],
+    [
+      'watch.test.ts',
+      "// @prune-watch docs/** AGENTS.md, packages/foo/src/**\n// @prune-watch docs/**\nimport { x } from './mod';",
+    ],
+    ['watch-block.test.ts', "/*\n * @prune-watch src/**\n */\nimport { x } from './mod';"],
     ['broken.ts', 'const = ;;; not valid ts {{{'],
   ];
 
@@ -275,6 +307,7 @@ describe('native parity: parseModule', () => {
       expect(rustImports, filename).toEqual(tsImports);
       expect([...rust.exports].sort(), filename).toEqual([...ts.exports].sort());
       expect(rust.pathLiterals, filename).toEqual(ts.pathLiterals);
+      expect(rust.watchGlobs, filename).toEqual(ts.watchGlobs);
     }
   });
 });
@@ -356,6 +389,18 @@ describe('native parity: git diff & graph cache', () => {
 
     const a = first.files.find((f) => f.path === 'src/a.ts');
     expect(a?.exports).toEqual(['a']);
+  });
+
+  nativeIt('updateGraphCache carries @prune-watch globs through the bincode cache', () => {
+    write('src/watched.test.ts', '// @prune-watch docs/**\nexport const w = 1;\n');
+    const cachePath = join(repo, '.fast-test-prune', 'graph-watch.bin');
+    const files = ['src/watched.test.ts'];
+    const first = native!.updateGraphCache({ repoRoot: repo, parseableFiles: files, cachePath });
+    expect(first.files[0]?.watchGlobs).toEqual(['docs/**']);
+    // Warm round-trip: the globs survive the bincode cache.
+    const warm = native!.updateGraphCache({ repoRoot: repo, parseableFiles: files, cachePath });
+    expect(warm.reparsedFiles).toBe(0);
+    expect(warm.files[0]?.watchGlobs).toEqual(['docs/**']);
   });
 });
 

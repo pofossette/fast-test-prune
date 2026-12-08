@@ -121,6 +121,12 @@ pub enum RecallReason {
     CoChange { source: String },
     #[serde(rename = "rule")]
     Rule { rule: String },
+    /// Pinned by its last failure (`.fast-test-prune/pinned.json`).
+    #[serde(rename = "pinned")]
+    Pinned,
+    /// Self-declared `// @prune-watch <glob>` annotation in the test file.
+    #[serde(rename = "prune-watch", rename_all = "camelCase")]
+    PruneWatch { source: String, pattern: String },
 }
 
 impl RecallReason {
@@ -134,6 +140,8 @@ impl RecallReason {
             RecallReason::PathLiteral { .. } => "path-literal",
             RecallReason::CoChange { .. } => "co-change",
             RecallReason::Rule { .. } => "rule",
+            RecallReason::Pinned => "pinned",
+            RecallReason::PruneWatch { .. } => "prune-watch",
         }
     }
 }
@@ -197,6 +205,10 @@ pub struct ChannelsInput {
     pub path_literal: Option<bool>,
     /// Capped git co-change recall. Default true.
     pub co_change: Option<bool>,
+    /// Last-failure pinning (mandatory recall of pinned tests). Default true.
+    pub pinned: Option<bool>,
+    /// Self-declared `// @prune-watch` glob recall. Default true.
+    pub prune_watch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -215,6 +227,10 @@ pub struct WeightsInput {
     pub path_literal: Option<f64>,
     /// Base score for co-change recalls, scaled by confidence (default 60).
     pub co_change: Option<f64>,
+    /// Score for last-failure pinned recalls (default 100).
+    pub pinned: Option<f64>,
+    /// Score for `@prune-watch` glob matches (default 80).
+    pub prune_watch: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -303,6 +319,10 @@ pub struct PlanSelectionInput {
     pub fusion: FusionInput,
     /// Capped co-change targets per changed file (top-K, time-decayed).
     pub co_change: HashMap<String, Vec<CoChangeTarget>>,
+    /// Last-failure pinned test files (mandatory recall).
+    pub pinned_tests: Vec<String>,
+    /// Test file → self-declared `// @prune-watch` globs.
+    pub watch_globs: HashMap<String, Vec<String>>,
 }
 
 /// A co-change recall target with its smoothed, time-decayed confidence.
@@ -387,4 +407,6 @@ pub struct ParsedModuleOutput {
     /// Relative/package path string literals (excluding import specifiers),
     /// used for weak `path-literal` edges in test files.
     pub path_literals: Vec<String>,
+    /// Self-declared `// @prune-watch <glob...>` annotations from the file header.
+    pub watch_globs: Vec<String>,
 }
