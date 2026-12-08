@@ -59,7 +59,7 @@ import type {
   Selection,
 } from './types.js';
 
-const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 export function isTestFile(path: string): boolean {
   return TEST_FILE_RE.test(path);
@@ -293,7 +293,7 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
 
   const testsByStem = new Map<string, string[]>();
   for (const file of input.allTestFiles) {
-    const testStem = stem(file).replace(/\.(?:test|spec)$/, '');
+    const testStem = stem(file).replace(/\.(?:test|spec|e2e)$/, '');
     const list = testsByStem.get(testStem) ?? [];
     list.push(file);
     testsByStem.set(testStem, list);

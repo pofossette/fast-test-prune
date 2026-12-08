@@ -86,6 +86,19 @@ export {
   topLevelStatementSpans,
 } from './core/parser.js';
 export {
+  buildExecArgs,
+  CommandLineError,
+  type ExecPlan,
+  type ExecRequest,
+  type ExecResult,
+  formatTestList,
+  LIST_FORMATS,
+  type ListFormat,
+  type RunnerPlan,
+  runExternalRunner,
+  splitCommandLine,
+} from './core/runner.js';
+export {
   type AssociationRule,
   DEFAULT_RULES,
   type PlanOptions,

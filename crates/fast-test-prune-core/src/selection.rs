@@ -239,6 +239,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         let test_stem = file_stem
             .strip_suffix(".test")
             .or_else(|| file_stem.strip_suffix(".spec"))
+            .or_else(|| file_stem.strip_suffix(".e2e"))
             .unwrap_or(file_stem);
         tests_by_stem
             .entry(test_stem.to_string())

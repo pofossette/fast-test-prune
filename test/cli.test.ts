@@ -20,6 +20,9 @@ describe('parseCliArgs', () => {
     ).toEqual({
       explain: true,
       json: false,
+      list: false,
+      format: undefined,
+      execCmd: undefined,
       budget: '15s',
       base: 'origin/main',
       head: undefined,

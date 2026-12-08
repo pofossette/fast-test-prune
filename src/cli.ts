@@ -31,14 +31,24 @@ import {
 import { formatExplainTrace } from './core/explain.js';
 import { cachedExportsOf, loadGraphCache, updateGraphCache } from './core/graph.js';
 import { renderJsonPlan } from './core/json-output.js';
+import {
+  CommandLineError,
+  formatTestList,
+  LIST_FORMATS,
+  type ListFormat,
+  type RunnerPlan,
+  runExternalRunner,
+} from './core/runner.js';
 import { planWithinBudget, selectImpactedTests } from './core/selection.js';
 import { durationForMs, loadDurations } from './core/state.js';
 import type {
+  BudgetPlan,
   PruningConstraints,
   RankingOptions,
   RecallChannels,
   RecallWeights,
   ScoreFusion,
+  Selection,
 } from './core/types.js';
 import { parseBudgetMs } from './core/types.js';
 
@@ -48,6 +58,9 @@ const DEFAULT_STATE_DIR = '.fast-test-prune';
 export interface CliOptions {
   explain: boolean;
   json: boolean;
+  list: boolean;
+  format: ListFormat | undefined;
+  execCmd: string | undefined;
   budget: string | undefined;
   base: string | undefined;
   head: string | undefined;
@@ -79,6 +92,12 @@ Options:
   --explain          Print the full recall/scoring/budget trace
   --json             Print the machine-readable JSON plan instead of text
                      (env FAST_TEST_PRUNE_JSON=1; supersedes --explain)
+  --list             Print only the selected test files (risk-density order);
+                     a global fallback lists every known test file
+  --format <fmt>     List format for --list: lines (default), space, json
+  --exec <cmd>       Run <cmd> with the selected files appended and forward
+                     its exit code; a global fallback runs the bare <cmd>,
+                     and zero selected tests skip the run (exit 0)
   --budget <budget>  Wall-clock budget: '15s', '15000ms' (env VITEST_BUDGET; default ${DEFAULT_BUDGET})
   --base <ref>       Diff base ref (env VITEST_BUDGET_BASE; default: worktree diff vs HEAD)
   --head <ref>       Diff head ref (env VITEST_BUDGET_HEAD; default 'HEAD')
@@ -135,6 +154,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   const options: CliOptions = {
     explain: false,
     json: false,
+    list: false,
+    format: undefined,
+    execCmd: undefined,
     budget: undefined,
     base: undefined,
     head: undefined,
@@ -169,6 +191,23 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         break;
       case '--json':
         options.json = true;
+        break;
+      case '--list':
+        options.list = true;
+        break;
+      case '--format': {
+        const format = readValue(flag, inline, next);
+        const match = LIST_FORMATS.find((f) => f === format);
+        if (!match) {
+          throw new CliUsageError(
+            `unknown list format: ${format} (one of ${LIST_FORMATS.join(', ')})`,
+          );
+        }
+        options.format = match;
+        break;
+      }
+      case '--exec':
+        options.execCmd = readValue(flag, inline, next);
         break;
       case '--budget':
         options.budget = readValue(flag, inline, next);
@@ -317,8 +356,12 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
   const tracked = trackedSnapshot === null ? null : trackedSnapshot.files;
   const diff = getChangedFilesWithPatch(repoRoot, diffOptions);
 
+  let selection: Selection;
+  let plan: BudgetPlan | null;
   if (tracked === null || diff === null) {
-    const selection = {
+    // Fail open: no git data means the full suite (an empty test universe,
+    // since without git we cannot even enumerate it).
+    selection = {
       global: true,
       globalReasons: ['git diff unavailable'],
       tests: [],
@@ -326,84 +369,117 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
       unmatchedFiles: [],
       hints: [],
     };
-    if (jsonEnabled) {
-      log(renderJsonPlan({ selection, plan: null, selectionDurationMs: elapsedMs(startedAt) }));
-      return 0;
-    }
-    for (const line of formatExplainTrace({
-      mode: 'budget',
-      selection,
-      plan: null,
-      budgetMs,
-    })) {
-      log(line);
-    }
-    return 0;
+    plan = null;
+  } else {
+    const durationStore = loadDurations(join(stateDirAbs, 'durations.json'));
+
+    const universe = new Set([...tracked.allFiles, ...diff.deleted]);
+    const contexts: ProjectContext[] = [
+      {
+        name: '(root)',
+        root: repoRoot,
+        rootPrefix: '',
+        aliases: [],
+        tsconfigPaths: findTsconfigPaths(repoRoot, repoRoot),
+      },
+    ];
+    const resolver = createResolver(repoRoot, contexts, universe);
+    const graph = updateGraphCache({
+      repoRoot,
+      cache: graphCache,
+      parseableFiles: tracked.sourceFiles,
+      resolve: resolver,
+      universe,
+    });
+    const touchedSymbols = touchedSymbolsOf(
+      repoRoot,
+      diffOptions,
+      diff.changed,
+      cachedExportsOf(graphCache),
+      diff.patchByFile,
+    );
+    // Co-change edges: the CLI is read-only, so a HEAD-keyed cache hit is used
+    // when present but a fresh computation is never persisted (save = false).
+    const coChange = computeCoChangeCached(repoRoot, join(stateDirAbs, 'cochange.json'), {}, false);
+
+    selection = selectImpactedTests({
+      changedFiles: diff.changed,
+      allTestFiles: tracked.testFiles,
+      graph,
+      touchedSymbols,
+      extraGraphCandidates: diff.deleted.filter((f) => !isTestFile(f)),
+      coChange: coChange?.edges,
+      channels: options.channels,
+      weights: options.weights,
+      fusion: options.fusion,
+    });
+    selection.changedFiles = [...diff.changed, ...diff.deleted];
+
+    plan = selection.global
+      ? null
+      : planWithinBudget(
+          selection,
+          (file) => durationForMs(durationStore, file, fileBytes(repoRoot, file)),
+          effectiveBudgetMs(budgetMs, {}),
+          {
+            ranking: options.ranking,
+            pruning: options.pruning,
+            wallCapMs: Math.max(budgetMs - DEFAULT_STARTUP_MS, 1_000),
+            parallelism: { startupMs: DEFAULT_STARTUP_MS, workers: resolveWorkers({}) },
+          },
+        );
   }
 
-  const durationStore = loadDurations(join(stateDirAbs, 'durations.json'));
+  const runnerPlan: RunnerPlan = {
+    global: selection.global,
+    globalReasons: selection.globalReasons,
+    // plan.run is sorted risk-density first; the selection order is the
+    // fallback for plans that never materialized (global only).
+    selected: plan?.run.map((t) => t.file) ?? selection.tests.map((t) => t.file),
+    all: tracked?.testFiles ?? [],
+  };
 
-  const universe = new Set([...tracked.allFiles, ...diff.deleted]);
-  const contexts: ProjectContext[] = [
-    {
-      name: '(root)',
-      root: repoRoot,
-      rootPrefix: '',
-      aliases: [],
-      tsconfigPaths: findTsconfigPaths(repoRoot, repoRoot),
-    },
-  ];
-  const resolver = createResolver(repoRoot, contexts, universe);
-  const graph = updateGraphCache({
-    repoRoot,
-    cache: graphCache,
-    parseableFiles: tracked.sourceFiles,
-    resolve: resolver,
-    universe,
-  });
-  const touchedSymbols = touchedSymbolsOf(
-    repoRoot,
-    diffOptions,
-    diff.changed,
-    cachedExportsOf(graphCache),
-    diff.patchByFile,
-  );
-  // Co-change edges: the CLI is read-only, so a HEAD-keyed cache hit is used
-  // when present but a fresh computation is never persisted (save = false).
-  const coChange = computeCoChangeCached(repoRoot, join(stateDirAbs, 'cochange.json'), {}, false);
-
-  const selection = selectImpactedTests({
-    changedFiles: diff.changed,
-    allTestFiles: tracked.testFiles,
-    graph,
-    touchedSymbols,
-    extraGraphCandidates: diff.deleted.filter((f) => !isTestFile(f)),
-    coChange: coChange?.edges,
-    channels: options.channels,
-    weights: options.weights,
-    fusion: options.fusion,
-  });
-  selection.changedFiles = [...diff.changed, ...diff.deleted];
-
-  const plan = selection.global
-    ? null
-    : planWithinBudget(
-        selection,
-        (file) => durationForMs(durationStore, file, fileBytes(repoRoot, file)),
-        effectiveBudgetMs(budgetMs, {}),
-        {
-          ranking: options.ranking,
-          pruning: options.pruning,
-          wallCapMs: Math.max(budgetMs - DEFAULT_STARTUP_MS, 1_000),
-          parallelism: { startupMs: DEFAULT_STARTUP_MS, workers: resolveWorkers({}) },
-        },
+  if (options.format !== undefined && !options.list) {
+    log('error: --format requires --list');
+    return 2;
+  }
+  if (options.list) {
+    const output = formatTestList(runnerPlan, options.format ?? 'lines');
+    if (output !== '') log(output);
+    return 0;
+  }
+  if (options.execCmd !== undefined) {
+    let code: number;
+    try {
+      const result = runExternalRunner(
+        { command: options.execCmd, selected: runnerPlan.selected, global: runnerPlan.global },
+        { cwd: repoRoot },
       );
+      if (result.error !== undefined) log(`error: ${result.error}`);
+      if (result.skipped) log('[fast-test-prune] no tests selected; skipping --exec');
+      code = result.code;
+    } catch (error) {
+      if (error instanceof CommandLineError) {
+        log(`error: ${error.message}`);
+        return 2;
+      }
+      throw error;
+    }
+    return code;
+  }
 
   if (jsonEnabled) {
     log(renderJsonPlan({ selection, plan, selectionDurationMs: elapsedMs(startedAt) }));
     return 0;
   }
   if (!options.explain) {
+    if (selection.global) {
+      log(
+        `[fast-test-prune] global fallback: ${selection.globalReasons.join(', ')} ` +
+          `(pass --explain for the full trace)`,
+      );
+      return 0;
+    }
     log(
       `[fast-test-prune] selected=${plan?.run.length ?? selection.tests.length} ` +
         `pruned=${plan?.pruned.length ?? 0} changed=${selection.changedFiles.length} ` +
