@@ -599,3 +599,172 @@ describe('selectImpactedTests: configurable channels, weights, fusion', () => {
     ).toBe(80 + 0.5 * 25);
   });
 });
+
+describe('selectImpactedTests: precise lockfile recall (npm:<pkg> virtual nodes)', () => {
+  // src/util.ts imports lodash (bare specifier → npm:lodash edge);
+  // packages/foo/test/baz.test.ts imports src/util.ts.
+  const npmGraph: ImportGraph = {
+    reverse: new Map([
+      ['npm:lodash', [{ importer: 'src/util.ts', names: '*', kind: 'import' }]],
+      [
+        'src/util.ts',
+        [
+          {
+            importer: 'packages/foo/test/baz.test.ts',
+            names: ['util'],
+            kind: 'import',
+          },
+        ],
+      ],
+    ]),
+    files: new Set(),
+  };
+
+  it('recalls transitive importers of changed packages instead of going global', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['pnpm-lock.yaml'],
+      allTestFiles: ALL_TESTS,
+      graph: npmGraph,
+      projects: PROJECTS,
+      lockfileChanges: new Map([['pnpm-lock.yaml', ['lodash']]]),
+    });
+    expect(selection.global).toBe(false);
+    expect(selection.tests.map((t) => t.file)).toEqual(['packages/foo/test/baz.test.ts']);
+    // hop 2: dependencyBase(100) − 2 × hopDecay(20).
+    expect(selection.tests[0]?.score).toBeCloseTo(60, 6);
+    expect(selection.tests[0]?.reasons[0]).toMatchObject({
+      kind: 'dependency',
+      source: 'npm:lodash',
+    });
+    expect(selection.unmatchedFiles).not.toContain('pnpm-lock.yaml');
+  });
+
+  it('fails open to global without confidently extracted packages', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['pnpm-lock.yaml'],
+      allTestFiles: ALL_TESTS,
+      graph: npmGraph,
+      projects: PROJECTS,
+    });
+    expect(selection.global).toBe(true);
+    expect(selection.globalReasons[0]).toContain('build-critical-config');
+  });
+
+  it('recalls nothing (and stays non-global) when no test imports the changed packages', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['pnpm-lock.yaml'],
+      allTestFiles: ALL_TESTS,
+      graph: npmGraph,
+      projects: PROJECTS,
+      lockfileChanges: new Map([['pnpm-lock.yaml', ['left-pad']]]),
+    });
+    expect(selection.global).toBe(false);
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('package.json changing alongside still forces the full suite', () => {
+    const selection = selectImpactedTests({
+      changedFiles: ['pnpm-lock.yaml', 'package.json'],
+      allTestFiles: ALL_TESTS,
+      graph: npmGraph,
+      projects: PROJECTS,
+      lockfileChanges: new Map([['pnpm-lock.yaml', ['lodash']]]),
+    });
+    expect(selection.global).toBe(true);
+    expect(selection.globalReasons[0]).toContain('package.json');
+  });
+});
+
+describe('selectImpactedTests: ignoreTypeImports', () => {
+  const typeGraph: ImportGraph = {
+    reverse: new Map([
+      [
+        'src/types.ts',
+        [
+          { importer: 'test/type-consumer.test.ts', names: '*', kind: 'import', typeOnly: true },
+          { importer: 'test/value-consumer.test.ts', names: ['T'], kind: 'import' },
+        ],
+      ],
+    ]),
+    files: new Set(),
+  };
+  const typeInput = {
+    changedFiles: ['src/types.ts'],
+    allTestFiles: ['test/type-consumer.test.ts', 'test/value-consumer.test.ts'],
+    graph: typeGraph,
+    touchedSymbols: new Map<string, Set<string> | null>(),
+  };
+
+  it('excludes type-only edges from dependency traversal when enabled', () => {
+    const selection = selectImpactedTests({ ...typeInput, ignoreTypeImports: true });
+    const files = selection.tests.map((t) => t.file);
+    expect(files).not.toContain('test/type-consumer.test.ts');
+    expect(files).toContain('test/value-consumer.test.ts');
+  });
+
+  it('traverses type-only edges by default (safe)', () => {
+    const selection = selectImpactedTests(typeInput);
+    expect(selection.tests.map((t) => t.file)).toContain('test/type-consumer.test.ts');
+  });
+});
+
+describe('planWithinBudget: EMA failure-rate prior', () => {
+  const selection = {
+    global: false,
+    globalReasons: [],
+    changedFiles: ['x.ts'],
+    unmatchedFiles: [],
+    hints: [],
+    tests: [
+      { file: 'fast.test.ts', score: 80, mandatory: false, reasons: [] },
+      { file: 'slow.test.ts', score: 80, mandatory: false, reasons: [] },
+    ],
+  };
+  const estimates: Record<string, number> = {
+    'fast.test.ts': 100,
+    'slow.test.ts': 400,
+  };
+
+  it('boosts recently failing tests without changing the estimated durations', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
+      failureRates: { 'slow.test.ts': 1 },
+    });
+    // slow: 80 × 1.5 = 120 → density 0.3; fast: 80/100 = 0.8. Order by
+    // density keeps fast first, but the boosted score is what gets reported.
+    const slow = plan.run.find((t) => t.file === 'slow.test.ts');
+    expect(slow?.score).toBeCloseTo(120, 6);
+    expect(slow?.density).toBeCloseTo(0.3, 6);
+    expect(slow?.estimatedMs).toBe(400);
+    const fast = plan.run.find((t) => t.file === 'fast.test.ts');
+    expect(fast?.score).toBe(80);
+  });
+
+  it('lets a failing test overtake an equal-score peer in claim order', () => {
+    const tie = {
+      ...selection,
+      tests: [
+        { file: 'a.test.ts', score: 50, mandatory: false, reasons: [] },
+        { file: 'b.test.ts', score: 50, mandatory: false, reasons: [] },
+      ],
+    };
+    const plan = planWithinBudget(tie, () => 100, 100_000, {
+      failureRates: { 'b.test.ts': 0.8 },
+    });
+    expect(plan.run.map((t) => t.file)).toEqual(['b.test.ts', 'a.test.ts']);
+  });
+
+  it('failurePriorWeight: 0 disables the boost entirely', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
+      failureRates: { 'slow.test.ts': 1 },
+      failurePriorWeight: 0,
+    });
+    expect(plan.run.find((t) => t.file === 'slow.test.ts')?.score).toBe(80);
+  });
+
+  it('ignores out-of-range and unknown rates', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
+      failureRates: { 'slow.test.ts': Number.NaN, 'other.test.ts': 1 },
+    });
+    expect(plan.run.find((t) => t.file === 'slow.test.ts')?.score).toBe(80);
+  });
+});

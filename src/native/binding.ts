@@ -25,6 +25,8 @@ export interface NativeReverseEdge {
   names: '*' | string[];
   kind: 'import' | 'reexport' | 'reexport-all' | 'dynamic' | 'mock' | 'runtime' | 'path-literal';
   reexports?: Record<string, string>;
+  /** Type-only edge (`import type` / `export type … from`). */
+  typeOnly?: boolean;
 }
 
 export interface NativeRuleDecision {
@@ -53,6 +55,7 @@ export interface NativePlanSelectionInput {
     maxHops?: number;
     fanOutThreshold?: number;
     fanOutNeighborCap?: number;
+    ignoreTypeImports?: boolean;
   };
   channels: {
     changedTest?: boolean;
@@ -76,6 +79,10 @@ export interface NativePlanSelectionInput {
     coChange?: number;
   };
   fusion: { mode?: string; secondChannelFactor?: number };
+  /** Precise lockfile recall: changed lockfile → extracted npm package names. */
+  lockfileChanges?: Record<string, string[]>;
+  /** Exclude type-only edges from the dependency traversal (default false). */
+  ignoreTypeImports?: boolean;
 }
 
 export interface NativePlanWithinBudgetInput {
@@ -97,6 +104,10 @@ export interface NativePlanWithinBudgetInput {
   startupMs?: number;
   /** Worker count for the wall-clock estimate. */
   workers?: number;
+  /** EMA failure-rate prior per test file (0..1). */
+  failureRates?: Record<string, number>;
+  /** Prior strength: score × (1 + weight × failureRate). Default 0.5. */
+  failurePriorWeight?: number;
 }
 
 export interface NativeDiffOptions {
@@ -115,6 +126,7 @@ export interface NativeParsedImport {
   names: '*' | string[];
   kind: NativeReverseEdge['kind'];
   reexports?: Record<string, string>;
+  typeOnly?: boolean;
 }
 
 export interface NativeParsedModule {

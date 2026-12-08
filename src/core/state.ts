@@ -22,6 +22,13 @@ export interface DurationStore {
   updatedAt: string;
   /** Repo-relative test file → observed wall time in ms. */
   durations: Record<string, number>;
+  /**
+   * Repo-relative test file → EMA failure rate in [0, 1] (0 = recent passes,
+   * 1 = recent failures). Optional for backward compatibility with
+   * `durations.json` files written before this field existed; used as a
+   * gentle ranking prior in `planWithinBudget`.
+   */
+  failureRates?: Record<string, number>;
 }
 
 export function emptyDurationStore(): DurationStore {
@@ -39,7 +46,21 @@ export function loadDurations(path: string): DurationStore {
     for (const [file, ms] of Object.entries(parsed.durations)) {
       if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) durations[file] = ms;
     }
-    return { version: 1, updatedAt: String(parsed.updatedAt ?? ''), durations };
+    const store: DurationStore = {
+      version: 1,
+      updatedAt: String(parsed.updatedAt ?? ''),
+      durations,
+    };
+    if (typeof parsed.failureRates === 'object' && parsed.failureRates !== null) {
+      const failureRates: Record<string, number> = {};
+      for (const [file, rate] of Object.entries(parsed.failureRates)) {
+        if (typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1) {
+          failureRates[file] = rate;
+        }
+      }
+      store.failureRates = failureRates;
+    }
+    return store;
   } catch {
     return emptyDurationStore();
   }
@@ -76,6 +97,30 @@ export function mergeDurations(store: DurationStore, observed: Record<string, nu
       previous === undefined
         ? Math.round(ms)
         : Math.round(previous * (1 - SMOOTHING) + ms * SMOOTHING);
+  }
+}
+
+/** EMA smoothing for the failure-rate prior (gentler than durations). */
+const FAILURE_SMOOTHING = 0.3;
+
+/**
+ * Merge pass/fail outcomes (0 = pass, 1 = fail) into the failure-rate prior.
+ * A test's first observed outcome becomes its rate directly, so a fresh
+ * regression is boosted immediately; afterwards the EMA decays toward the
+ * recent behavior.
+ */
+export function mergeFailureRates(store: DurationStore, outcomes: Record<string, 0 | 1>): void {
+  const entries = Object.entries(outcomes);
+  if (entries.length === 0) return;
+  const rates = store.failureRates ?? {};
+  store.failureRates = rates;
+  for (const [file, outcome] of entries) {
+    const previous = rates[file];
+    const next =
+      previous === undefined
+        ? outcome
+        : previous * (1 - FAILURE_SMOOTHING) + outcome * FAILURE_SMOOTHING;
+    rates[file] = Number(next.toFixed(4));
   }
 }
 

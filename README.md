@@ -16,7 +16,7 @@
 Git diff（worktree / staged / base...head / pre-push refs）
                     │
                     ▼
-   ┌─ 多路召回（changed file 驱动的 7 路信号）─────────────┐
+   ┌─ 多路召回（changed file 驱动的 8 路信号）─────────────┐
    │ ① changed-test      改动测试文件自召回（mandatory）    │
    │ ② name-mapping      src/foo/bar.ts ↔ bar.test.ts      │
    │ ③ dependency        反向依赖图遍历（符号随桶传播）      │
@@ -24,6 +24,7 @@ Git diff（worktree / staged / base...head / pre-push refs）
    │ ⑤ runtime-only      importDurations 隔离低权重通道    │
    │ ⑥ path-literal      测试内路径字面量弱边（限 1 跳）    │
    │ ⑦ co-change         git 共变更限流召回（topK=4）       │
+   │ ⑧ lockfile          npm:<pkg> 虚拟节点精确召回         │
    └──────────────────────────────────────────────────────┘
                     │
                     ▼
@@ -46,6 +47,8 @@ Git diff（worktree / staged / base...head / pre-push refs）
 - **runtime 边隔离**：`importDurations` 是传递闭包，只记录静态图不可达的目标，进隔离低权重通道（默认 40 分），每个测试每次运行整组覆写，绝不污染依赖通道的 barrel 符号去噪。
 - **co-change 限流**：跳过 mega-commit（>25 文件）与 merge commit，时间衰减置信度 `Σexp(-λΔd)/|files| ÷ (Σₛexp(-λΔd) + 1.5)`，每个源文件 topK=4，按 `HEAD` sha 缓存在 `.fast-test-prune/cochange.json`。
 - **Noisy-OR 融合**（默认）：`100 × (1 - ∏(1 - min(0.99, s/100)))`，独立证据通道概率合并；`sublinear` / `sum` / `max` 可配置。
+- **lockfile 精确召回**：仅 `pnpm-lock.yaml` / `package-lock.json` 变更时，对比前后内容提取变动包名，沿 `npm:<pkg>` 虚拟边精确召回传递依赖该包的测试；解析不出包名或 `package.json` 同步变更时严格 fail-open 退回全量。
+- **失败率先验**：`durations.json` 额外记录每个测试的 EMA 失败率（pass=0 / fail=1，α=0.3），`planWithinBudget` 以 `score × (1 + 0.5 × rate)` 温和提升近期回归的排序，不挤占正常测试配额。
 
 ---
 
@@ -91,8 +94,10 @@ npx fast-test-prune --explain
 | `budget`                   | 环境变量 `VITEST_BUDGET` | 墙钟预算 `'15s'` / `'15000ms'`                              |
 | `stateDir`                 | `.fast-test-prune`       | 本地状态目录（durations / graph / stats）                   |
 | `fusion`                   | `{ mode: 'noisy-or' }`   | 通道融合方式                                                |
-| `channels`                 | 全开                     | 七路召回开关                                                |
+| `channels`                 | 全开                     | 八路召回开关                                                |
 | `weights`                  | 内置                     | 各通道分值覆盖                                              |
+| `ignoreTypeImports`        | `false`                  | 依赖遍历忽略 `import type` / `export type` 边               |
+| `failurePriorWeight`       | `0.5`                    | 失败率排序先验强度（0 = 关闭）                              |
 | `coChange`                 | `{ enabled: true }`      | 共变更窗口/topK/λ 等调参                                    |
 | `pruning`                  | —                        | `minTests` `maxTests` `minScore` `perProjectMin` 等柔性约束 |
 | `base` / `head` / `staged` | worktree diff            | diff 范围（env `VITEST_BUDGET_BASE/HEAD` 优先）             |

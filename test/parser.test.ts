@@ -229,3 +229,53 @@ describe('AST-span diff attribution (topLevelStatementSpans + extractTouchedBySp
     expect(extractTouchedBySpans(narrow, content, spans)).toEqual(new Set(['foo']));
   });
 });
+
+describe('parseModule: type-only imports and re-exports', () => {
+  it('marks `import type` declarations as typeOnly', () => {
+    const parsed = parseModule(`
+import type { T } from './types';
+import type Def from './def';
+import type * as ns from './ns';
+    `);
+    expect(parsed.imports.map((i) => [i.specifier, i.typeOnly])).toEqual([
+      ['./types', true],
+      ['./def', true],
+      ['./ns', true],
+    ]);
+    expect(parsed.imports[1]?.names).toEqual(['default']);
+  });
+
+  it('marks declarations whose specifiers are all inline `type`', () => {
+    const parsed = parseModule(`import { type A, type B } from './x';`);
+    expect(parsed.imports[0]?.typeOnly).toBe(true);
+    expect(parsed.imports[0]?.names).toEqual(['A', 'B']);
+  });
+
+  it('keeps mixed value/type imports as value edges', () => {
+    const parsed = parseModule(`
+import { type A, b } from './y';
+import def, { type C } from './z';
+import { d } from './w';
+    `);
+    expect(parsed.imports.map((i) => i.typeOnly ?? false)).toEqual([false, false, false]);
+  });
+
+  it('marks `export type … from` and `export type *` re-exports', () => {
+    const parsed = parseModule(`
+export type { T } from './a';
+export type * from './b';
+export type * as ns from './c';
+export { type U } from './d';
+export { type V, w } from './e';
+export { x } from './f';
+    `);
+    const bySpec = new Map(parsed.imports.map((i) => [i.specifier, i]));
+    expect(bySpec.get('./a')).toMatchObject({ kind: 'reexport', typeOnly: true });
+    expect(bySpec.get('./b')).toMatchObject({ kind: 'reexport-all', typeOnly: true });
+    expect(bySpec.get('./c')).toMatchObject({ kind: 'reexport-all', typeOnly: true });
+    expect(bySpec.get('./d')).toMatchObject({ kind: 'reexport', typeOnly: true });
+    // Mixed value/type re-export stays a value edge.
+    expect(bySpec.get('./e')?.typeOnly ?? false).toBe(false);
+    expect(bySpec.get('./f')?.typeOnly ?? false).toBe(false);
+  });
+});

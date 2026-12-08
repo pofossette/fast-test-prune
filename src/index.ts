@@ -64,6 +64,8 @@ export {
   graphFromCache,
   loadGraphCache,
   mergeRuntimeEdges,
+  NPM_NODE_PREFIX,
+  npmPackageName,
   PARSEABLE_RE,
   resolutionCandidates,
   saveGraphCache,
@@ -75,6 +77,13 @@ export {
   type JsonPlanInput,
   renderJsonPlan,
 } from './core/json-output.js';
+export {
+  changedPackagesFromContents,
+  type LockfileDiffOptions,
+  type LockfileKind,
+  lockfileKindOf,
+  lockfilePackageChanges,
+} from './core/lockfile.js';
 export {
   extractExportedSymbols,
   extractTouchedBySpans,
@@ -100,6 +109,7 @@ export {
 } from './core/runner.js';
 export {
   type AssociationRule,
+  DEFAULT_FAILURE_PRIOR_WEIGHT,
   DEFAULT_RULES,
   type PlanOptions,
   type ProjectInfo,
@@ -115,6 +125,7 @@ export {
   estimateDurationMs,
   loadDurations,
   mergeDurations,
+  mergeFailureRates,
   reconcileShadow,
   type ShadowReconciliation,
   type StatsRecord,

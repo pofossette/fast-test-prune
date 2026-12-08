@@ -13,6 +13,19 @@ use crate::types::{BudgetPlan, PlanWithinBudgetInput, RankedTest};
 
 type Comparator = fn(&RankedTest, &RankedTest) -> Ordering;
 
+/// Default failure-rate prior strength (mirrors the TS selection.ts port).
+const DEFAULT_FAILURE_PRIOR_WEIGHT: f64 = 0.5;
+
+/// Failure-rate prior boost: score × (1 + weight × clamp(rate, 0, 1)).
+fn apply_failure_prior(score: f64, rate: Option<f64>, weight: f64) -> f64 {
+    match rate {
+        Some(rate) if rate.is_finite() && weight > 0.0 => {
+            score * (1.0 + weight * rate.clamp(0.0, 1.0))
+        }
+        _ => score,
+    }
+}
+
 fn cmp_f64(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
@@ -44,6 +57,9 @@ fn comparator_for(strategy: &str) -> Comparator {
 pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     let comparator = comparator_for(input.ranking.strategy.as_deref().unwrap_or("density"));
     let pruning = &input.pruning;
+    let prior_weight = input
+        .failure_prior_weight
+        .unwrap_or(DEFAULT_FAILURE_PRIOR_WEIGHT);
     let mut ranked: Vec<RankedTest> = input
         .selection
         .tests
@@ -55,13 +71,16 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
                 .copied()
                 .unwrap_or(0.0)
                 .max(1.0);
+            // EMA failure-rate prior: recently failing tests get a gentle
+            // score boost so real regressions claim budget first.
+            let score = apply_failure_prior(t.score, input.failure_rates.get(&t.file).copied(), prior_weight);
             RankedTest {
                 file: t.file.clone(),
-                score: t.score,
+                score,
                 mandatory: t.mandatory,
                 reasons: t.reasons.clone(),
                 estimated_ms,
-                density: t.score / estimated_ms,
+                density: score / estimated_ms,
             }
         })
         .collect();
@@ -242,6 +261,37 @@ mod tests {
         let mut s = selection();
         s.tests.retain(|t| !t.mandatory);
         s
+    }
+
+    #[test]
+    fn failure_rate_prior_boosts_recent_regressions_gently() {
+        // fast.test.ts (80, 100ms) vs mid.test.ts (60, 300ms): without a prior
+        // fast wins on density (0.8 vs 0.2); a max failure rate lifts mid to
+        // 60 × 1.5 / 300 = 0.3 — still below fast (gentle, no starvation),
+        // while slow.test.ts (90, 9000ms, always failing) overtakes its
+        // no-prior position against equal-density peers.
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection: no_mandatory(),
+            estimates: estimates(),
+            budget_ms: 100_000.0,
+            failure_rates: std::collections::HashMap::from([("mid.test.ts".to_string(), 1.0)]),
+            ..Default::default()
+        });
+        assert_eq!(run_files(&plan), vec!["fast.test.ts", "mid.test.ts", "slow.test.ts"]);
+        let mid = plan.run.iter().find(|t| t.file == "mid.test.ts").unwrap();
+        assert_eq!(mid.score, 90.0);
+
+        // weight 0 disables the prior entirely.
+        let plan = plan_within_budget(&PlanWithinBudgetInput {
+            selection: no_mandatory(),
+            estimates: estimates(),
+            budget_ms: 100_000.0,
+            failure_rates: std::collections::HashMap::from([("mid.test.ts".to_string(), 1.0)]),
+            failure_prior_weight: Some(0.0),
+            ..Default::default()
+        });
+        let mid = plan.run.iter().find(|t| t.file == "mid.test.ts").unwrap();
+        assert_eq!(mid.score, 60.0);
     }
 
     #[test]

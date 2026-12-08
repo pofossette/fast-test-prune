@@ -31,6 +31,8 @@
    - **路径命名亲和**：`src/foo/bar.ts` 召回 `bar.test.ts(x)`，按「同包同相对目录 > 同包 > 跨包」分层赋分；跳过 `index`、`types` 等泛化文件名。变更的测试文件自身直接进入 `mandatory`。
    - **Barrel 符号级反向依赖图**：从变更文件沿反向边遍历，沿 `reexport` / `reexport-all` 传播受影响导出符号集；当某个 barrel/公共模块被大量无关测试引用时，仅放行命中受影响符号或 `*` 边（命名空间/动态/mock）的测试。
    - **声明式配置规则**：按规则表将构建配置（全局兜底）、部署资产（必跑冒烟集）、跨语言契约（如 Go/Rust 变更触发 TS 契约测试）映射到目标集。
+   - **lockfile 精确召回**：裸外部包导入在图中记录为 `npm:<pkg>` 虚拟节点；当仅 lockfile（`pnpm-lock.yaml` / `package-lock.json`）变更且能对比前后内容自信地提取变动包名时，沿虚拟边精确召回传递依赖这些包的测试，替代 build 关键配置的全量兜底；解析失败、`package.json` 同步变更或变更无法归因到包时严格 fail-open 退回 `global: true`。
+   - **`ignoreTypeImports`**（默认 `false`）：解析器标记 `import type` / `export type … from`（含全部行内 `type` 说明符）的边；开启后这些 type-only 边不参与反向依赖遍历。
 3. **噪音抑制（Denoise）**
    - 限制反向遍历跳数上限（如 `maxHops`）；
    - 对高扇出公共节点引入**分项目轮询保底（Project Round-Robin Cap）**，防止单一子项目占满预算。
@@ -38,6 +40,7 @@
    - 亚线性融合：`topScore + 0.25 * secondChannelScore`，避免单路重复计分，同时让多路交叉命中优于偶然同名；`fusion.mode` 可切换为 `sum`（全部相加）或 `max`（只取最高通道），`fusion.secondChannelFactor` 调整次通道系数。
    - 各通道打分可通过 `weights` 覆盖（`changedTest` / `nameMappingSameDir` / `nameMappingSamePkg` / `nameMappingCrossPkg` / `dependencyBase` / `dependencyHopDecay` / `configRule`）；整条召回通道可通过 `channels` 关闭（`changedTest` / `nameMapping` / `dependency` / `configRules`）。
    - 风险密度：`density = score / estimatedDurationMs`。
+   - 失败率先验：`durations.json` 的 `failureRates` 记录每个测试文件的 EMA 失败率（pass=0 / fail=1，α=0.3）；`planWithinBudget` 以 `score × (1 + failurePriorWeight × rate)`（默认 weight 0.5）温和提升近期回归测试的排序，不挤占正常测试配额。
    - 冷启动耗时估算：无历史数据时按文件字节数做有界线性估算；有真实耗时后使用 EMA（指数移动平均）更新。
 5. **并发折算与预算截断**
    - 将墙钟预算扣除 Vitest 启动/project 初始化固定开销后，按有效并发 worker 数折算为单文件耗时之和上限；
@@ -57,7 +60,7 @@
    - 在预算模式下，接收跨所有 `test.projects` 的完整 `TestSpecification[]`，调用 `Core` 完成全局裁剪与按 `density` 降序排列，直接返回有序的运行子集，实现跨项目统一预算控制与第 1 秒 Fail-Fast。
    - 在 `VITEST_BUDGET_SHADOW=1` 模式下，不裁剪 `files`（保留全量执行顺序或仅记录排序），在后台计算预算裁剪集 `run`，交由 `Reporter` 做事后对账。
 3. **`Reporter` 运行时采集与对账**
-   - 从内存中的测试模块结果直接读取每个测试文件的真实执行耗时，写入 `durations.json`（无需额外落盘并解析全量 JSON 报告）。
+   - 从内存中的测试模块结果直接读取每个测试文件的真实执行耗时，写入 `durations.json`（无需额外落盘并解析全量 JSON 报告）；同次运行以 pass=0 / fail=1 更新 `failureRates` EMA 失败率先验。
    - 读取 Vitest 提供的 `importDurations` 等模块加载观测数据，将静态解析难以覆盖的动态 `import()` / `vi.importActual` 边合入 `graph.json`。
    - 在 Shadow Mode 下，将「真实失败测试文件集合」与「预算裁剪集 `run`」比对，计算并输出本次 Shadow Recall，同时追加记录到 `stats.jsonl`。
 
@@ -75,9 +78,14 @@
     "updatedAt": "2026-12-08T00:00:00.000Z",
     "durations": {
       "packages/contracts/test/domain/task-queue.test.ts": 412
+    },
+    "failureRates": {
+      "packages/contracts/test/domain/task-queue.test.ts": 0.3
     }
   }
   ```
+
+  `failureRates`（可选，向后兼容）：按测试文件的 EMA 失败率先验（pass=0 / fail=1），供 `planWithinBudget` 温和提权近期回归。
 
 - `graph.json`：基于文件 hash/mtime 的增量静态依赖图与运行时 `importDurations` 补边缓存，目标使热启动选测控制在 `< 30ms`。
 - `stats.jsonl`：每次运行（含 Shadow Mode）的决策摘要与对账日志（预算、候选数、选中数、裁剪数、选测耗时、Shadow Recall、Time-to-First-Failure）。

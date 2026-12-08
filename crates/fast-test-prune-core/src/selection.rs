@@ -265,6 +265,21 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             }
             continue;
         }
+        // Precise lockfile recall: the JS side vouches the changed package
+        // names were confidently extracted — recall the tests that
+        // transitively import them (`npm:<pkg>` virtual nodes) instead of
+        // running the full suite. Absent entries fall through to the
+        // (pre-matched) build-critical global decision — fail open.
+        if let Some(packages) = input.lockfile_changes.get(file) {
+            for pkg in packages {
+                let node = format!("npm:{pkg}");
+                if candidate_set.insert(node.clone()) {
+                    graph_candidates.push(node);
+                }
+            }
+            matched_changed.insert(file);
+            continue;
+        }
         if let Some(decision) = rule_decisions.get(file) {
             match decision.action {
                 Some(RuleAction::Global) => {
@@ -390,6 +405,10 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
                 .fan_out_neighbor_cap
                 .unwrap_or(DEFAULT_FAN_OUT_NEIGHBOR_CAP),
             touched_symbols,
+            ignore_type_imports: input
+                .ignore_type_imports
+                .or(input.collect_options.ignore_type_imports)
+                .unwrap_or(false),
         };
         let bucket_of = |path: &str| -> String {
             projects
@@ -632,6 +651,7 @@ mod tests {
                     names: Names::List(vec!["widget".into()]),
                     kind: EdgeKind::Import,
                     reexports: None,
+                    type_only: false,
                 }],
             )]),
             files: vec![],
@@ -719,6 +739,7 @@ mod tests {
                         names: Names::Star,
                         kind: EdgeKind::ReexportAll,
                         reexports: None,
+                        type_only: false,
                     }],
                 ),
                 (
@@ -729,18 +750,21 @@ mod tests {
                             names: Names::List(vec!["Foo".into()]),
                             kind: EdgeKind::Import,
                             reexports: None,
+                            type_only: false,
                         },
                         ReverseEdge {
                             importer: "test/bar.test.ts".to_string(),
                             names: Names::List(vec!["Bar".into()]),
                             kind: EdgeKind::Import,
                             reexports: None,
+                            type_only: false,
                         },
                         ReverseEdge {
                             importer: "test/unrelated.test.ts".to_string(),
                             names: Names::Star,
                             kind: EdgeKind::Runtime,
                             reexports: None,
+                            type_only: false,
                         },
                     ],
                 ),
@@ -859,6 +883,84 @@ mod tests {
     }
 
     #[test]
+    fn lockfile_changes_recall_npm_virtual_node_importers() {
+        let graph = GraphInput {
+            reverse: HashMap::from([
+                (
+                    "npm:lodash".to_string(),
+                    vec![ReverseEdge {
+                        importer: "src/util.ts".to_string(),
+                        names: Names::Star,
+                        kind: EdgeKind::Import,
+                        reexports: None,
+                        type_only: false,
+                    }],
+                ),
+                (
+                    "src/util.ts".to_string(),
+                    vec![ReverseEdge {
+                        importer: "packages/foo/test/baz.test.ts".to_string(),
+                        names: Names::List(vec!["util".into()]),
+                        kind: EdgeKind::Import,
+                        reexports: None,
+                        type_only: false,
+                    }],
+                ),
+            ]),
+            files: vec![],
+        };
+        let mut input = base_input(&["pnpm-lock.yaml"]);
+        input.graph = graph;
+        input.lockfile_changes =
+            HashMap::from([("pnpm-lock.yaml".to_string(), vec!["lodash".to_string()])]);
+        let selection = select_impacted_tests(&input);
+        // No global fallback: the transitive npm:lodash importer is recalled.
+        assert!(!selection.global);
+        let files: Vec<&str> = selection.tests.iter().map(|t| t.file.as_str()).collect();
+        assert_eq!(files, vec!["packages/foo/test/baz.test.ts"]);
+        assert!(!selection.unmatched_files.contains(&"pnpm-lock.yaml".to_string()));
+
+        // Without lockfileChanges the build-critical global decision (pre-
+        // matched on the JS side) would fire; with it absent, nothing is
+        // recalled through npm: nodes by accident.
+        let plain = select_impacted_tests(&base_input(&["pnpm-lock.yaml"]));
+        assert!(plain.tests.is_empty());
+    }
+
+    #[test]
+    fn ignore_type_imports_excludes_type_only_edges_from_recall() {
+        let graph = GraphInput {
+            reverse: HashMap::from([(
+                "src/types.ts".to_string(),
+                vec![
+                    ReverseEdge {
+                        importer: "packages/foo/test/baz.test.ts".to_string(),
+                        names: Names::Star,
+                        kind: EdgeKind::Import,
+                        reexports: None,
+                        type_only: true,
+                    },
+                    ReverseEdge {
+                        importer: "packages/foo/test/bar.test.ts".to_string(),
+                        names: Names::List(vec!["T".into()]),
+                        kind: EdgeKind::Import,
+                        reexports: None,
+                        type_only: false,
+                    },
+                ],
+            )]),
+            files: vec![],
+        };
+        let mut input = base_input(&["src/types.ts"]);
+        input.graph = graph;
+        input.ignore_type_imports = Some(true);
+        let selection = select_impacted_tests(&input);
+        let files: Vec<&str> = selection.tests.iter().map(|t| t.file.as_str()).collect();
+        assert!(!files.contains(&"packages/foo/test/baz.test.ts"));
+        assert!(files.contains(&"packages/foo/test/bar.test.ts"));
+    }
+
+    #[test]
     fn fusion_modes() {
         let graph = GraphInput {
             reverse: HashMap::from([(
@@ -868,6 +970,7 @@ mod tests {
                     names: Names::List(vec!["widget".into()]),
                     kind: EdgeKind::Import,
                     reexports: None,
+                    type_only: false,
                 }],
             )]),
             files: vec![],

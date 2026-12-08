@@ -29,6 +29,12 @@ export interface ReverseEdge {
   kind: EdgeKind;
   /** For kind 'reexport': imported name → re-exported name (`a`→`b` for `export { a as b } from`). */
   reexports?: Record<string, string>;
+  /**
+   * True for `import type` / `export type … from` edges (including
+   * declarations whose specifiers are all inline `type`). Excluded from
+   * reverse dependency traversal when `ignoreTypeImports` is enabled.
+   */
+  typeOnly?: boolean;
 }
 
 export interface ImportGraph {

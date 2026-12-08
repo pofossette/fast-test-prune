@@ -64,6 +64,42 @@ export function createRelativeResolver(universe: Set<string>): Resolver {
   };
 }
 
+// ── External package (npm:) virtual nodes ─────────────────────────────
+
+/**
+ * Virtual graph-node prefix for bare external package imports: a test
+ * importing `lodash` produces a reverse edge from `npm:lodash`. These nodes
+ * only act as traversal roots when a lockfile change confidently names the
+ * changed packages (see `lockfile.ts`); they never join ordinary traversal.
+ */
+export const NPM_NODE_PREFIX = 'npm:';
+
+/**
+ * The npm package name behind a bare import specifier (`lodash/fp` →
+ * `lodash`, `@scope/pkg/sub` → `@scope/pkg`), or null when the specifier is
+ * relative/absolute/builtin/URL/`#imports`-style — i.e. not an external
+ * package reference.
+ */
+export function npmPackageName(specifier: string): string | null {
+  if (
+    specifier.startsWith('.') ||
+    specifier.startsWith('/') ||
+    specifier.startsWith('#') ||
+    specifier.startsWith('node:') ||
+    specifier.includes('://')
+  ) {
+    return null;
+  }
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/');
+    return parts.length >= 2 && parts[0]!.length > 1 && parts[1]!.length > 0
+      ? `${parts[0]}/${parts[1]}`
+      : null;
+  }
+  const first = specifier.split('/')[0]!;
+  return first.length > 0 ? first : null;
+}
+
 // ── Path-literal weak edges ───────────────────────────────────────────
 
 const TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
@@ -126,9 +162,28 @@ export function buildImportGraph(options: BuildGraphOptions): ImportGraph {
     }
     const parsed = parseModule(content, file);
     const staticTargets = new Set<string>();
+    const npmTargets = new Set<string>();
     for (const parsedImport of parsed.imports) {
       const resolved = options.resolve(file, parsedImport.specifier);
-      if (!resolved || resolved === file || !fileSet.has(resolved)) continue;
+      if (resolved === undefined) {
+        // Unresolved bare specifier: an external package. Record the
+        // `npm:<pkg>` virtual edge so a precise lockfile diff can recall
+        // exactly the tests that (transitively) import the changed package.
+        const pkg = npmPackageName(parsedImport.specifier);
+        if (pkg !== null) {
+          const target = `${NPM_NODE_PREFIX}${pkg}`;
+          if (!npmTargets.has(target)) {
+            npmTargets.add(target);
+            const list = reverse.get(target) ?? [];
+            const edge: ReverseEdge = { importer: file, names: '*', kind: 'import' };
+            if (parsedImport.typeOnly === true) edge.typeOnly = true;
+            list.push(edge);
+            reverse.set(target, list);
+          }
+        }
+        continue;
+      }
+      if (resolved === file || !fileSet.has(resolved)) continue;
       staticTargets.add(resolved);
       const list = reverse.get(resolved) ?? [];
       const edge: ReverseEdge = {
@@ -137,6 +192,7 @@ export function buildImportGraph(options: BuildGraphOptions): ImportGraph {
         kind: parsedImport.kind,
       };
       if (parsedImport.reexports !== undefined) edge.reexports = parsedImport.reexports;
+      if (parsedImport.typeOnly === true) edge.typeOnly = true;
       list.push(edge);
       reverse.set(resolved, list);
     }
@@ -163,6 +219,8 @@ interface CachedEdge {
   reexports?: Record<string, string>;
   /** Runtime-observed edges (importDurations); not invalidated by mtime. */
   runtime?: boolean;
+  /** Type-only edge (`import type` / `export type … from`). */
+  typeOnly?: boolean;
 }
 
 interface CachedFile {
@@ -179,7 +237,12 @@ interface CachedFile {
 }
 
 export interface GraphCache {
-  version: 1;
+  /**
+   * Cache format version. Version 2 introduced `npm:<pkg>` virtual edges and
+   * per-edge `typeOnly` flags — entries written by older versions lack them,
+   * so they are discarded and re-parsed once.
+   */
+  version: 2;
   /** Repo-relative file → parse metadata and forward (outgoing) edges. */
   files: Record<string, CachedFile>;
   /** Cross-run memoization unrelated to individual file entries. */
@@ -193,14 +256,14 @@ export interface GraphCache {
 }
 
 export function emptyGraphCache(): GraphCache {
-  return { version: 1, files: {} };
+  return { version: 2, files: {} };
 }
 
 export function loadGraphCache(path: string): GraphCache {
   try {
     if (!existsSync(path)) return emptyGraphCache();
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<GraphCache>;
-    if (parsed.version !== 1 || typeof parsed.files !== 'object' || !parsed.files) {
+    if (parsed.version !== 2 || typeof parsed.files !== 'object' || !parsed.files) {
       return emptyGraphCache();
     }
     return parsed as GraphCache;
@@ -278,10 +341,26 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
 
     const edges: CachedEdge[] = [];
     const staticTargets = new Set<string>();
+    const npmTargets = new Set<string>();
     const parsed = parseModule(content, file);
     for (const parsedImport of parsed.imports) {
       const resolved = options.resolve(file, parsedImport.specifier);
-      if (!resolved || resolved === file || !universe.has(resolved)) continue;
+      if (resolved === undefined) {
+        // Unresolved bare specifier: external package → `npm:<pkg>` virtual
+        // edge (see buildImportGraph).
+        const pkg = npmPackageName(parsedImport.specifier);
+        if (pkg !== null) {
+          const target = `${NPM_NODE_PREFIX}${pkg}`;
+          if (!npmTargets.has(target)) {
+            npmTargets.add(target);
+            const edge: CachedEdge = { target, names: '*', kind: 'import' };
+            if (parsedImport.typeOnly === true) edge.typeOnly = true;
+            edges.push(edge);
+          }
+        }
+        continue;
+      }
+      if (resolved === file || !universe.has(resolved)) continue;
       staticTargets.add(resolved);
       const edge: CachedEdge = {
         target: resolved,
@@ -289,6 +368,7 @@ export function updateGraphCache(options: UpdateGraphCacheOptions): ImportGraph 
         kind: parsedImport.kind,
       };
       if (parsedImport.reexports !== undefined) edge.reexports = parsedImport.reexports;
+      if (parsedImport.typeOnly === true) edge.typeOnly = true;
       edges.push(edge);
     }
     // Weak path-literal edges (test files only; never duplicating a static
@@ -335,10 +415,12 @@ export function graphFromCache(cache: GraphCache, universe: Set<string>): Import
   const reverse = new Map<string, ReverseEdge[]>();
   for (const [importer, entry] of Object.entries(cache.files)) {
     for (const edge of entry.edges) {
-      if (!universe.has(edge.target)) continue;
+      // `npm:<pkg>` virtual nodes are never part of the on-disk universe.
+      if (!universe.has(edge.target) && !edge.target.startsWith(NPM_NODE_PREFIX)) continue;
       const list = reverse.get(edge.target) ?? [];
       const out: ReverseEdge = { importer, names: edge.names, kind: edge.kind };
       if (edge.reexports !== undefined) out.reexports = edge.reexports;
+      if (edge.typeOnly === true) out.typeOnly = true;
       list.push(out);
       reverse.set(edge.target, list);
     }
@@ -440,6 +522,11 @@ export interface CollectDependentsOptions {
   fanOutNeighborCap: number;
   /** changed file → its touched exported symbols (null/absent = unknown). */
   touchedSymbols: Map<string, Set<string> | null>;
+  /**
+   * Exclude type-only edges (`import type` / `export type … from`) from the
+   * traversal. Default false (type changes recall exactly like value changes).
+   */
+  ignoreTypeImports?: boolean;
   /** Bucket key used for round-robin sampling of high-fan-out nodes. */
   bucketOf?: (path: string) => string;
   /** Predicate marking test files (never capped). */
@@ -645,8 +732,12 @@ export function collectDependents(
       // `runtime` edges belong to the isolated runtime-only channel; they
       // must never participate in dependency traversal (their '*' names
       // would destroy barrel denoising). `path-literal` edges may only be
-      // traversed once per path (no literal→literal chaining).
-      (edge) => edge.kind !== 'runtime' && (!viaLiteral || edge.kind !== 'path-literal'),
+      // traversed once per path (no literal→literal chaining). Type-only
+      // edges are excluded when `ignoreTypeImports` is enabled.
+      (edge) =>
+        edge.kind !== 'runtime' &&
+        !(options.ignoreTypeImports === true && edge.typeOnly === true) &&
+        (!viaLiteral || edge.kind !== 'path-literal'),
     );
     let filteredHere = false;
     if (propagate !== '*') {

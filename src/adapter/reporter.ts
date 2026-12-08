@@ -2,7 +2,9 @@
  * BudgetReporter: runtime capture and reconciliation.
  *
  * - Collects real per-file test durations from the in-memory test modules
- *   and merges them into `.fast-test-prune/durations.json` (EMA).
+ *   and merges them into `.fast-test-prune/durations.json` (EMA), alongside
+ *   a pass/fail EMA failure-rate prior (`failureRates`) used by
+ *   `planWithinBudget` to rank recent regressions first.
  * - Reads Vitest's `importDurations` module-load observations and merges
  *   runtime edges into `.fast-test-prune/graph.json`, covering dynamic
  *   `import()` / `vi.importActual` chains that static analysis cannot see.
@@ -125,12 +127,17 @@ export class BudgetReporter implements Reporter {
     const planned = session.plan([...this.moduleIds]);
     if (planned === null) return;
 
-    // 1. Duration write-back (EMA).
+    // 1. Duration write-back (EMA) + failure-rate prior update (pass = 0,
+    // fail = 1, over every collected test module).
     const observed: Record<string, number> = {};
     for (const [file, ms] of this.durations) {
       if (isTestFile(file)) observed[file] = ms;
     }
-    session.writeDurations(planned, observed);
+    const outcomes: Record<string, 0 | 1> = {};
+    for (const file of this.moduleIds) {
+      if (isTestFile(file)) outcomes[file] = this.failedFiles.has(file) ? 1 : 0;
+    }
+    session.writeDurations(planned, observed, outcomes);
 
     // 2. Runtime edge merge (dynamic import / importActual blind spots).
     // importDurations is the transitive module-load closure: targets already

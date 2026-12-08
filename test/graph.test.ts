@@ -13,6 +13,7 @@ import {
   type GraphCache,
   loadGraphCache,
   mergeRuntimeEdges,
+  npmPackageName,
   saveGraphCache,
   updateGraphCache,
 } from '../src/core/graph.js';
@@ -454,5 +455,66 @@ describe('incremental cache', () => {
     const cachePath = join(repo, 'corrupt.json');
     writeFileSync(cachePath, '{not json');
     expect(loadGraphCache(cachePath)).toEqual(emptyGraphCache());
+  });
+});
+
+describe('npm:<pkg> virtual edges', () => {
+  it('records bare external imports as npm virtual nodes', () => {
+    const graph = graphOf({
+      'src/util.ts': 'import _ from "lodash";\nexport const u = 1;',
+      'test/it.test.ts':
+        'import { core } from "@scope/core/sub";\nimport { test } from "vitest";\ntest("t", () => {});',
+    });
+    const lodash = graph.reverse.get('npm:lodash');
+    expect(lodash?.map((e) => e.importer)).toEqual(['src/util.ts']);
+    const scoped = graph.reverse.get('npm:@scope/core');
+    expect(scoped?.map((e) => e.importer)).toEqual(['test/it.test.ts']);
+    expect(scoped?.[0]?.names).toBe('*');
+    expect(graph.reverse.get('npm:vitest')?.map((e) => e.importer)).toEqual(['test/it.test.ts']);
+    // Relative imports never become npm edges.
+    expect([...graph.reverse.keys()].filter((k) => k.startsWith('npm:./')).length).toBe(0);
+  });
+
+  it('marks type-only package imports as typeOnly npm edges', () => {
+    const graph = graphOf({
+      'src/types.ts': 'import type { T } from "lodash";\nexport type { T };',
+    });
+    expect(graph.reverse.get('npm:lodash')?.[0]?.typeOnly).toBe(true);
+  });
+
+  it('survives the incremental cache round-trip (graphFromCache keeps npm nodes)', () => {
+    write('npm/a.ts', 'import _ from "lodash";\nexport const a = 1;');
+    const files = ['npm/a.ts'];
+    const universe = new Set(files);
+    const cache: GraphCache = emptyGraphCache();
+    const resolve = createRelativeResolver(universe);
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+    expect(cache.files['npm/a.ts']?.edges.some((e) => e.target === 'npm:lodash')).toBe(true);
+
+    const cachePath = join(repo, 'npm-graph.json');
+    saveGraphCache(cachePath, cache);
+    const loaded = loadGraphCache(cachePath);
+    const graph = updateGraphCache({
+      repoRoot: repo,
+      cache: loaded,
+      parseableFiles: files,
+      resolve,
+      universe,
+    });
+    expect(graph.reverse.get('npm:lodash')?.[0]?.importer).toBe('npm/a.ts');
+  });
+
+  it('npmPackageName splits bare specifiers and rejects non-packages', () => {
+    expect(npmPackageName('lodash')).toBe('lodash');
+    expect(npmPackageName('lodash/fp')).toBe('lodash');
+    expect(npmPackageName('@scope/pkg')).toBe('@scope/pkg');
+    expect(npmPackageName('@scope/pkg/sub/path')).toBe('@scope/pkg');
+    expect(npmPackageName('./rel')).toBeNull();
+    expect(npmPackageName('../rel')).toBeNull();
+    expect(npmPackageName('/abs')).toBeNull();
+    expect(npmPackageName('node:fs')).toBeNull();
+    expect(npmPackageName('#internal')).toBeNull();
+    expect(npmPackageName('https://x/y')).toBeNull();
+    expect(npmPackageName('@scope')).toBeNull();
   });
 });
