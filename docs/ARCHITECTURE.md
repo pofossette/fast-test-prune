@@ -66,6 +66,7 @@
 默认存放在项目根 `.vitest-budget/`（需加入 `.gitignore`，不入库）：
 
 - `durations.json`：按仓库相对路径索引的 EMA 耗时缓存。
+
   ```json
   {
     "version": 1,
@@ -75,6 +76,7 @@
     }
   }
   ```
+
 - `graph.json`：基于文件 hash/mtime 的增量静态依赖图与运行时 `importDurations` 补边缓存，目标使热启动选测控制在 `< 30ms`。
 - `stats.jsonl`：每次运行（含 Shadow Mode）的决策摘要与对账日志（预算、候选数、选中数、裁剪数、选测耗时、Shadow Recall、Time-to-First-Failure）。
 

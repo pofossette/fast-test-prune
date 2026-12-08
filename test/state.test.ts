@@ -1,0 +1,155 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  appendStats,
+  durationForMs,
+  emptyDurationStore,
+  estimateDurationMs,
+  loadDurations,
+  mergeDurations,
+  reconcileShadow,
+  type StatsRecord,
+  saveDurations,
+} from '../src/core/state.js';
+import type { BudgetPlan, Selection } from '../src/core/types.js';
+
+let dir: string;
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'vitest-budget-state-'));
+});
+
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('duration store', () => {
+  it('cold-start estimate is byte-size based and bounded', () => {
+    expect(estimateDurationMs(0)).toBe(500);
+    expect(estimateDurationMs(10_000)).toBe(700);
+    expect(estimateDurationMs(10_000_000)).toBe(15_000); // capped
+  });
+
+  it('durationForMs prefers history over the estimate', () => {
+    const store = emptyDurationStore();
+    store.durations['a.test.ts'] = 1234;
+    expect(durationForMs(store, 'a.test.ts', 50_000)).toBe(1234);
+    expect(durationForMs(store, 'b.test.ts', 0)).toBe(estimateDurationMs(0));
+  });
+
+  it('EMA merge converges toward observations', () => {
+    const store = emptyDurationStore();
+    mergeDurations(store, { 'a.test.ts': 1000 });
+    expect(store.durations['a.test.ts']).toBe(1000);
+    mergeDurations(store, { 'a.test.ts': 2000 });
+    // 0.6 × 1000 + 0.4 × 2000
+    expect(store.durations['a.test.ts']).toBe(1400);
+  });
+
+  it('skips invalid observations', () => {
+    const store = emptyDurationStore();
+    mergeDurations(store, { 'a.test.ts': 0, 'b.test.ts': Number.NaN, 'c.test.ts': 500 });
+    expect(store.durations).toEqual({ 'c.test.ts': 500 });
+  });
+
+  it('load/save round-trips and corrupt files degrade to empty', () => {
+    const path = join(dir, 'durations.json');
+    const store = emptyDurationStore();
+    store.durations['x.test.ts'] = 42;
+    saveDurations(path, store);
+    const loaded = loadDurations(path);
+    expect(loaded.durations['x.test.ts']).toBe(42);
+    expect(loaded.updatedAt).not.toBe('');
+
+    writeFileSync(join(dir, 'broken.json'), '{"version": 99}');
+    expect(loadDurations(join(dir, 'broken.json'))).toEqual(emptyDurationStore());
+    expect(loadDurations(join(dir, 'missing.json'))).toEqual(emptyDurationStore());
+  });
+});
+
+describe('stats.jsonl', () => {
+  it('appends one JSON line per record', () => {
+    const path = join(dir, 'stats.jsonl');
+    const base: StatsRecord = {
+      timestamp: '2026-12-08T00:00:00.000Z',
+      mode: 'budget',
+      budgetMs: 15_000,
+      selectionDurationMs: 12,
+      global: false,
+      globalReasons: [],
+      changedCount: 2,
+      selectedCount: 3,
+      prunedCount: 1,
+      estimatedWallMs: 4000,
+      timeToFirstFailureMs: null,
+    };
+    appendStats(path, base);
+    appendStats(path, { ...base, selectedCount: 5 });
+    const lines = readFileSync(path, 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0]!).selectedCount).toBe(3);
+    expect(JSON.parse(lines[1]!).selectedCount).toBe(5);
+  });
+});
+
+describe('reconcileShadow', () => {
+  const selection: Selection = {
+    global: false,
+    globalReasons: [],
+    tests: [],
+    changedFiles: ['src/x.ts'],
+    unmatchedFiles: [],
+    hints: [],
+  };
+  const plan: BudgetPlan = {
+    run: [
+      {
+        file: 'test/caught.test.ts',
+        score: 80,
+        mandatory: false,
+        reasons: [],
+        estimatedMs: 100,
+        density: 0.8,
+      },
+    ],
+    pruned: [
+      {
+        file: 'test/pruned-fail.test.ts',
+        score: 70,
+        mandatory: false,
+        reasons: [],
+        estimatedMs: 100,
+        density: 0.7,
+      },
+    ],
+    estimatedTotalMs: 100,
+    budgetMs: 1000,
+  };
+
+  it('splits failed files into caught / missed-pruned / missed-unrecalled', () => {
+    const reconciliation = reconcileShadow(selection, plan, [
+      'test/caught.test.ts',
+      'test/pruned-fail.test.ts',
+      'test/never-recalled.test.ts',
+    ]);
+    expect(reconciliation.caught).toEqual(['test/caught.test.ts']);
+    expect(reconciliation.missedPruned).toEqual(['test/pruned-fail.test.ts']);
+    expect(reconciliation.missedUnrecalled).toEqual(['test/never-recalled.test.ts']);
+    expect(reconciliation.recall).toBeCloseTo(1 / 3, 4);
+  });
+
+  it('returns null recall when nothing failed', () => {
+    expect(reconcileShadow(selection, plan, []).recall).toBeNull();
+  });
+
+  it('a global selection counts every failure as caught', () => {
+    const globalSelection = { ...selection, global: true };
+    const reconciliation = reconcileShadow(globalSelection, plan, ['test/x.test.ts']);
+    expect(reconciliation.caught).toEqual(['test/x.test.ts']);
+    expect(reconciliation.recall).toBe(1);
+  });
+});

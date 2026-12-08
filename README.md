@@ -69,11 +69,23 @@ export default defineConfig({
 
 ### 环境变量与诊断开关
 
-| 开关 | 说明 | 示例 |
-|---|---|---|
-| `VITEST_BUDGET` | 启用预算裁剪模式并设置墙钟预算 | `VITEST_BUDGET=15s vitest run` |
-| `VITEST_BUDGET_SHADOW` | 影子模式：跑全量测试，同时输出裁剪集命中/漏检对账 | `VITEST_BUDGET_SHADOW=1 vitest run` |
-| `--explain` | 输出任意测试文件被选中或被裁剪的完整召回/打分/耗时溯源链 | `vitest run --explain` |
+| 开关                    | 说明                                                     | 示例                                 |
+| ----------------------- | -------------------------------------------------------- | ------------------------------------ |
+| `VITEST_BUDGET`         | 启用预算裁剪模式并设置墙钟预算                           | `VITEST_BUDGET=15s vitest run`       |
+| `VITEST_BUDGET_SHADOW`  | 影子模式：跑全量测试，同时输出裁剪集命中/漏检对账        | `VITEST_BUDGET_SHADOW=1 vitest run`  |
+| `VITEST_BUDGET_EXPLAIN` | 输出任意测试文件被选中或被裁剪的完整召回/打分/耗时溯源链 | `VITEST_BUDGET_EXPLAIN=1 vitest run` |
+
+### 独立 CLI（`vitest-budget`）
+
+Vitest 自身的 CLI 会拒绝未知 flag，因此溯源链另提供独立入口——直接运行纯内核规划器，无需经过 Vitest：
+
+```sh
+npx vitest-budget --explain --budget 15s            # 工作区 diff（默认）
+npx vitest-budget --explain --base origin/main      # 分支区间 diff
+npx vitest-budget --explain --staged                # 暂存区 diff
+```
+
+CLI 只读不改：不会写入 `.vitest-budget/` 状态目录。
 
 ---
 

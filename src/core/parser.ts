@@ -1,0 +1,297 @@
+/**
+ * AST-based import/export extraction on top of `oxc-parser`.
+ *
+ * Extracts:
+ *   - static `import` (side-effect, default, named, namespace)
+ *   - dynamic `import()`
+ *   - `vi.mock` / `vi.importActual` / `jest.mock` / `jest.doMock`
+ *   - `export * from` and `export * as ns from`
+ *   - `export { a as b } from`
+ *   - the module's own exported symbol set (including 'default')
+ *
+ * All node handling uses the AST types exported by `oxc-parser`
+ * (`@oxc-project/types`); narrowing happens through the `type` discriminant
+ * and small type guards — no `as unknown as` bridges.
+ */
+
+import type {
+  Argument,
+  BindingPattern,
+  BindingProperty,
+  BindingRestElement,
+  Declaration,
+  Expression,
+  ModuleExportName,
+  Node,
+  Program,
+  StringLiteral,
+} from 'oxc-parser';
+import { parseSync } from 'oxc-parser';
+
+import type { EdgeKind } from './types.js';
+
+export interface ParsedImport {
+  specifier: string;
+  names: '*' | string[];
+  kind: EdgeKind;
+  /** For kind 'reexport': imported name → re-exported name. */
+  reexports?: Record<string, string>;
+}
+
+export interface ParsedModule {
+  imports: ParsedImport[];
+  /** Exported names; contains 'default' when a default export exists. */
+  exports: Set<string>;
+}
+
+// ── Narrowing helpers ─────────────────────────────────────────────────
+
+/**
+ * Structural guard for the recursive whole-AST walk: every oxc AST node is a
+ * member of the exported `Node` union, and every member carries a string
+ * `type` discriminant.
+ */
+function isNode(value: unknown): value is Node {
+  return (
+    typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'
+  );
+}
+
+/** Identifier or string-literal module export name (`a`, `'a-b'`). */
+function moduleExportName(node: ModuleExportName): string {
+  return node.type === 'Identifier' ? node.name : node.value;
+}
+
+function stringLiteralValue(
+  node: Expression | Argument | StringLiteral | null | undefined,
+): string | undefined {
+  if (node === null || node === undefined) return undefined;
+  return node.type === 'Literal' && typeof node.value === 'string' ? node.value : undefined;
+}
+
+const MOCK_OBJECTS = new Set(['vi', 'jest']);
+const MOCK_METHODS = new Set(['mock', 'doMock', 'importActual', 'importMock']);
+
+// ── Pattern helpers for export name collection ────────────────────────
+
+function collectPatternNames(
+  pattern: BindingPattern | BindingProperty | BindingRestElement | null,
+  out: Set<string>,
+): void {
+  if (pattern === null) return;
+  switch (pattern.type) {
+    case 'Identifier':
+      out.add(pattern.name);
+      return;
+    case 'ObjectPattern':
+      for (const prop of pattern.properties) {
+        if (prop.type === 'Property') collectPatternNames(prop.value, out);
+        else collectPatternNames(prop, out); // BindingRestElement
+      }
+      return;
+    case 'ArrayPattern':
+      for (const el of pattern.elements) collectPatternNames(el, out);
+      return;
+    case 'AssignmentPattern':
+      collectPatternNames(pattern.left, out);
+      return;
+    case 'RestElement':
+      collectPatternNames(pattern.argument, out);
+      return;
+  }
+}
+
+function collectDeclarationNames(declaration: Declaration, out: Set<string>): void {
+  switch (declaration.type) {
+    case 'FunctionDeclaration':
+    case 'ClassDeclaration':
+      if (declaration.id !== null) out.add(declaration.id.name);
+      return;
+    case 'TSInterfaceDeclaration':
+    case 'TSTypeAliasDeclaration':
+    case 'TSEnumDeclaration':
+      out.add(declaration.id.name);
+      return;
+    case 'TSModuleDeclaration': {
+      const id = declaration.id;
+      if (id.type === 'Identifier') out.add(id.name);
+      // `declare module 'name'` string-literal ids carry no exported symbol.
+      return;
+    }
+    case 'VariableDeclaration':
+      for (const declarator of declaration.declarations) {
+        collectPatternNames(declarator.id, out);
+      }
+      return;
+  }
+}
+
+// ── Main entry ────────────────────────────────────────────────────────
+
+/**
+ * Parse a TS/TSX (or JS/JSX) module. On parser errors the module is treated
+ * as unparsable: callers should fail open (star edges / full export surface),
+ * never silently drop edges — this function therefore never throws.
+ */
+export function parseModule(content: string, filename = 'module.ts'): ParsedModule {
+  const imports: ParsedImport[] = [];
+  const exports = new Set<string>();
+
+  let program: Program;
+  try {
+    const result = parseSync(filename, content, {
+      sourceType: 'module',
+      // Parse everything, even non-TS files; errors are non-fatal for us.
+      preserveParens: false,
+    });
+    program = result.program;
+  } catch {
+    // Unparsable file: no edges. Callers fail open (treat changed files as
+    // fully-touched), so dropping edges here is safe — it only affects the
+    // recall of *other* files' changes via this module.
+    return { imports: [], exports: new Set() };
+  }
+
+  for (const stmt of program.body) {
+    switch (stmt.type) {
+      case 'ImportDeclaration': {
+        const specifier = stringLiteralValue(stmt.source);
+        if (specifier === undefined) break;
+        const names: string[] = [];
+        let namespace = false;
+        for (const spec of stmt.specifiers) {
+          if (spec.type === 'ImportDefaultSpecifier') {
+            names.push('default');
+          } else if (spec.type === 'ImportNamespaceSpecifier') {
+            namespace = true;
+          } else {
+            // ImportSpecifier: imported name is an Identifier or string literal.
+            names.push(moduleExportName(spec.imported));
+          }
+        }
+        imports.push({
+          specifier,
+          names: namespace || names.length === 0 ? '*' : names,
+          kind: 'import',
+        });
+        break;
+      }
+      case 'ExportAllDeclaration': {
+        const specifier = stringLiteralValue(stmt.source);
+        if (specifier === undefined) break;
+        // Covers both `export * from` and `export * as ns from` — the
+        // namespace re-export makes the concrete names unknowable anyway.
+        imports.push({ specifier, names: '*', kind: 'reexport-all' });
+        break;
+      }
+      case 'ExportNamedDeclaration': {
+        const specifier = stringLiteralValue(stmt.source);
+        if (specifier !== undefined) {
+          const names: string[] = [];
+          const reexports: Record<string, string> = {};
+          for (const spec of stmt.specifiers) {
+            const imported = moduleExportName(spec.local);
+            names.push(imported);
+            reexports[imported] = moduleExportName(spec.exported);
+          }
+          imports.push({
+            specifier,
+            names: names.length > 0 ? names : '*',
+            kind: 'reexport',
+            reexports,
+          });
+        } else if (stmt.declaration !== null) {
+          collectDeclarationNames(stmt.declaration, exports);
+        } else {
+          // `export { a as b }` (local bindings)
+          for (const spec of stmt.specifiers) {
+            exports.add(moduleExportName(spec.exported));
+          }
+        }
+        break;
+      }
+      case 'ExportDefaultDeclaration':
+        exports.add('default');
+        break;
+    }
+  }
+
+  // Whole-AST walk for dynamic import() and vi.mock()/vi.importActual().
+  const visit = (node: Node): void => {
+    if (node.type === 'ImportExpression') {
+      const specifier = stringLiteralValue(node.source);
+      if (specifier !== undefined) {
+        imports.push({ specifier, names: '*', kind: 'dynamic' });
+      }
+    } else if (node.type === 'CallExpression') {
+      // oxc-parser always emits `import()` as an ImportExpression, so a
+      // CallExpression here is a regular call: look for vi.mock & friends.
+      const specifier = stringLiteralValue(node.arguments[0]);
+      if (node.callee.type === 'MemberExpression' && specifier !== undefined) {
+        const callee = node.callee;
+        const object = callee.object.type === 'Identifier' ? callee.object.name : undefined;
+        const property = callee.property.type === 'Identifier' ? callee.property.name : undefined;
+        if (
+          object !== undefined &&
+          MOCK_OBJECTS.has(object) &&
+          property !== undefined &&
+          MOCK_METHODS.has(property)
+        ) {
+          imports.push({ specifier, names: '*', kind: 'mock' });
+        }
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) if (isNode(item)) visit(item);
+      } else if (isNode(value)) {
+        visit(value);
+      }
+    }
+  };
+  visit(program);
+
+  return { imports, exports };
+}
+
+/** Names a module exports; 'default' included when it has a default export. */
+export function extractExportedSymbols(content: string, filename = 'module.ts'): Set<string> {
+  return parseModule(content, filename).exports;
+}
+
+// ── Touched-symbol attribution from a unified diff ────────────────────
+
+const IDENTIFIER_RE = /[A-Za-z_$][\w$]*/g;
+const HUNK_CONTEXT_RE = /^@@[^@]*@@\s*(.*)$/;
+const CONTEXT_DECL_RE =
+  /\b(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/;
+
+/**
+ * Exported symbols of a file that its diff touches, or null when attribution
+ * is impossible and the caller must treat *every* export as touched:
+ *
+ *  - the file has no attributable exports (e.g. a pure `export *` barrel);
+ *  - no exported identifier appears anywhere in the diff;
+ *  - a hunk header names an enclosing declaration that is NOT exported
+ *    (a touched private helper can alter any exported caller).
+ */
+export function extractTouchedExportedSymbols(
+  diffText: string,
+  exportedSymbols: ReadonlySet<string>,
+): Set<string> | null {
+  if (exportedSymbols.size === 0 || diffText === '') return null;
+
+  for (const line of diffText.split('\n')) {
+    const context = HUNK_CONTEXT_RE.exec(line)?.[1];
+    if (!context) continue;
+    const declared = CONTEXT_DECL_RE.exec(context)?.[1];
+    if (declared && !exportedSymbols.has(declared)) return null;
+  }
+
+  const touched = new Set<string>();
+  for (const match of diffText.matchAll(IDENTIFIER_RE)) {
+    const word = match[0];
+    if (exportedSymbols.has(word)) touched.add(word);
+  }
+  return touched.size > 0 ? touched : null;
+}

@@ -1,0 +1,58 @@
+/**
+ * `vitestBudget(options)`: the Vite/Vitest plugin entry point.
+ *
+ * The plugin wires the BudgetSequencer into `test.sequence.sequencer` and
+ * appends a BudgetReporter to `test.reporters`. Both share one BudgetSession
+ * per Vitest run (see session.ts).
+ *
+ * The plugin intentionally uses no vite/vitest *types* here so the plugin
+ * entry stays dependency-light; the sequencer/reporter import their types
+ * from `vitest/node` only.
+ */
+
+import { BudgetReporter } from './reporter.js';
+import { BudgetSequencer } from './sequencer.js';
+import { type BudgetPluginOptions, setActiveOptions } from './session.js';
+
+interface SequenceConfigLike {
+  sequencer?: unknown;
+  [key: string]: unknown;
+}
+
+interface TestConfigLike {
+  reporters?: unknown;
+  sequence?: SequenceConfigLike;
+  [key: string]: unknown;
+}
+
+interface ViteConfigLike {
+  test?: TestConfigLike;
+  [key: string]: unknown;
+}
+
+export interface VitestBudgetPlugin {
+  name: 'vitest-plugin-budget';
+  config(config: ViteConfigLike): void;
+}
+
+export function vitestBudget(options: BudgetPluginOptions = {}): VitestBudgetPlugin {
+  setActiveOptions(options);
+  const reporter = new BudgetReporter();
+  return {
+    name: 'vitest-plugin-budget',
+    config(config: ViteConfigLike) {
+      // Mutate the incoming config: avoids vite merge semantics for the
+      // reporters array (concat vs. replace differs across vite versions).
+      config.test ??= {};
+      const test = config.test;
+      const existing = test.reporters;
+      // When the user configured no reporters, keep the default one — an
+      // explicit reporters array replaces it entirely otherwise.
+      const normalized =
+        existing == null ? ['default'] : Array.isArray(existing) ? existing : [existing];
+      test.reporters = [...normalized, reporter];
+      test.sequence ??= {};
+      test.sequence.sequencer = BudgetSequencer;
+    },
+  };
+}

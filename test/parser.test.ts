@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  extractExportedSymbols,
+  extractTouchedExportedSymbols,
+  parseModule,
+} from '../src/core/parser.js';
+
+describe('parseModule: static imports', () => {
+  it('extracts default, named, aliased and namespace imports', () => {
+    const parsed = parseModule(`
+import defaultExport from './a';
+import { b } from './b';
+import { c as d } from './c';
+import * as ns from './ns';
+import './side-effect';
+    `);
+    const bySpec = new Map(parsed.imports.map((i) => [i.specifier, i]));
+    expect(bySpec.get('./a')?.names).toEqual(['default']);
+    expect(bySpec.get('./a')?.kind).toBe('import');
+    expect(bySpec.get('./b')?.names).toEqual(['b']);
+    expect(bySpec.get('./c')?.names).toEqual(['c']);
+    expect(bySpec.get('./ns')?.names).toBe('*');
+    expect(bySpec.get('./side-effect')?.names).toBe('*');
+  });
+
+  it('handles combined default + named imports', () => {
+    const parsed = parseModule(`import def, { x, y as z } from './combo';`);
+    expect(parsed.imports[0]?.names).toEqual(['default', 'x', 'y']);
+  });
+
+  it('ignores imports inside comments and string fixtures', () => {
+    const parsed = parseModule(`
+// import { ghost } from './ghost';
+/* import { ghost2 } from './ghost2'; */
+const fixture = "import { ghost3 } from './ghost3'";
+import { real } from './real';
+    `);
+    expect(parsed.imports).toHaveLength(1);
+    expect(parsed.imports[0]?.specifier).toBe('./real');
+  });
+});
+
+describe('parseModule: dynamic import and mocks', () => {
+  it('extracts dynamic import() specifiers', () => {
+    const parsed = parseModule(`
+export async function load() {
+  const mod = await import('./lazy');
+  return mod.default;
+}
+    `);
+    expect(parsed.imports).toEqual([{ specifier: './lazy', names: '*', kind: 'dynamic' }]);
+  });
+
+  it('extracts vi.mock / vi.importActual / jest.mock', () => {
+    const parsed = parseModule(`
+import { vi } from 'vitest';
+vi.mock('./mocked');
+vi.importActual('./actual');
+jest.mock('./jest-mocked');
+vi.doMock('./do-mocked');
+vi.importMock('./import-mocked');
+    `);
+    const specs = parsed.imports.map((i) => [i.specifier, i.kind]);
+    expect(specs).toEqual([
+      ['vitest', 'import'],
+      ['./mocked', 'mock'],
+      ['./actual', 'mock'],
+      ['./jest-mocked', 'mock'],
+      ['./do-mocked', 'mock'],
+      ['./import-mocked', 'mock'],
+    ]);
+  });
+});
+
+describe('parseModule: re-exports', () => {
+  it('handles export * from (barrel)', () => {
+    const parsed = parseModule(`export * from './leaf';`);
+    expect(parsed.imports).toEqual([{ specifier: './leaf', names: '*', kind: 'reexport-all' }]);
+  });
+
+  it('handles export * as ns from', () => {
+    const parsed = parseModule(`export * as ns from './leaf';`);
+    expect(parsed.imports).toEqual([{ specifier: './leaf', names: '*', kind: 'reexport-all' }]);
+  });
+
+  it('handles export { a as b } from with imported→exported mapping', () => {
+    const parsed = parseModule(`export { a as b, c } from './leaf';`);
+    expect(parsed.imports).toHaveLength(1);
+    expect(parsed.imports[0]?.kind).toBe('reexport');
+    expect(parsed.imports[0]?.names).toEqual(['a', 'c']);
+    expect(parsed.imports[0]?.reexports).toEqual({ a: 'b', c: 'c' });
+  });
+
+  it('handles type re-exports', () => {
+    const parsed = parseModule(`export type { Foo } from './types';`);
+    expect(parsed.imports[0]?.kind).toBe('reexport');
+    expect(parsed.imports[0]?.names).toEqual(['Foo']);
+  });
+});
+
+describe('extractExportedSymbols', () => {
+  it('collects declarations, export lists and default', () => {
+    const symbols = extractExportedSymbols(`
+export const a = 1;
+export function b() {}
+export class C {}
+export interface I {}
+export type T = string;
+export enum E { A }
+const d = 1;
+export { d as renamed };
+export default function main() {}
+    `);
+    expect(symbols).toEqual(new Set(['a', 'b', 'C', 'I', 'T', 'E', 'renamed', 'default']));
+  });
+
+  it('collects destructured variable exports', () => {
+    const symbols = extractExportedSymbols(`export const { x, y } = point();`);
+    expect(symbols).toEqual(new Set(['x', 'y']));
+  });
+
+  it('returns empty set for a pure re-export barrel', () => {
+    expect(extractExportedSymbols(`export * from './leaf';`)).toEqual(new Set());
+  });
+});
+
+describe('extractTouchedExportedSymbols', () => {
+  const exported = new Set(['foo', 'bar']);
+
+  it('attributable diff narrows to mentioned exports', () => {
+    const diff = `@@ -1,3 +1,3 @@\n-const x = foo(1)\n+const x = foo(2)`;
+    expect(extractTouchedExportedSymbols(diff, exported)).toEqual(new Set(['foo']));
+  });
+
+  it('returns null when no exported identifier appears', () => {
+    const diff = `@@ -1 +1 @@\n-const a = 1\n+const a = 2`;
+    expect(extractTouchedExportedSymbols(diff, exported)).toBeNull();
+  });
+
+  it('returns null when a hunk context names a private declaration', () => {
+    const diff = `@@ -10,2 +10,2 @@ function helper() {\n-foo()\n+foo(2)`;
+    expect(extractTouchedExportedSymbols(diff, exported)).toBeNull();
+  });
+
+  it('returns null for an empty export set (pure barrel)', () => {
+    expect(extractTouchedExportedSymbols('anything', new Set())).toBeNull();
+  });
+});

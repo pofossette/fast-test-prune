@@ -1,0 +1,71 @@
+{
+  "name": "vitest-plugin-budget",
+  "version": "0.1.0",
+  "description": "Vitest plugin: budget-based test selection and risk-density fail-fast ordering for AI-agent loops and local pre-push checks.",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pofossette/vitest-plugin-budget.git"
+  },
+  "keywords": [
+    "vitest",
+    "vitest-plugin",
+    "test-selection",
+    "impacted-tests",
+    "fail-fast",
+    "risk-density",
+    "ai-agents",
+    "pre-push"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "vitest-budget": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "check": "biome check .",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check:pack": "pnpm build && publint && npm pack --dry-run",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepare": "husky"
+  },
+  "dependencies": {
+    "oxc-parser": "^0.74.0"
+  },
+  "peerDependencies": {
+    "vitest": ">=3.0.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.0",
+    "@types/node": "^22.10.0",
+    "husky": "^9.1.7",
+    "markdownlint-cli2": "^0.18.1",
+    "publint": "^0.3.12",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0"
+  }
+}

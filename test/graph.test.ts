@@ -1,0 +1,270 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  buildImportGraph,
+  collectDependents,
+  createRelativeResolver,
+  emptyGraphCache,
+  type GraphCache,
+  loadGraphCache,
+  mergeRuntimeEdges,
+  saveGraphCache,
+  updateGraphCache,
+} from '../src/core/graph.js';
+
+let repo: string;
+const write = (file: string, content: string): void => {
+  mkdirSync(join(repo, file.split('/').slice(0, -1).join('/')), { recursive: true });
+  writeFileSync(join(repo, file), content);
+};
+
+beforeAll(() => {
+  repo = mkdtempSync(join(tmpdir(), 'vitest-budget-graph-'));
+});
+
+afterAll(() => {
+  rmSync(repo, { recursive: true, force: true });
+});
+
+function graphOf(files: Record<string, string>, extraUniverse: string[] = []) {
+  const entries = Object.entries(files);
+  for (const [file, content] of entries) write(file, content);
+  const names = entries.map(([file]) => file);
+  const universe = [...names, ...extraUniverse];
+  const set = new Set(universe);
+  return buildImportGraph({
+    repoRoot: repo,
+    parseableFiles: names,
+    resolve: createRelativeResolver(set),
+    universe: set,
+  });
+}
+
+describe('buildImportGraph', () => {
+  it('builds reverse edges with resolution candidates', () => {
+    const graph = graphOf({
+      'src/leaf.ts': 'export const x = 1;',
+      'src/mid.ts': 'import { x } from "./leaf";\nexport const y = x;',
+      'test/leaf.test.ts': 'import { y } from "../src/mid";\ntest("t", () => {});',
+    });
+    const mid = graph.reverse.get('src/mid.ts');
+    expect(mid).toHaveLength(1);
+    expect(mid![0]!.importer).toBe('test/leaf.test.ts');
+    const leaf = graph.reverse.get('src/leaf.ts');
+    expect(leaf![0]!.names).toEqual(['x']);
+  });
+
+  it('keeps deleted files as virtual resolution nodes', () => {
+    // 'src/gone.ts' is in the universe but not on disk — importers still resolve.
+    const graph = graphOf(
+      {
+        'src/consumer.ts': 'import { g } from "./gone";\nexport const c = g;',
+      },
+      ['src/gone.ts'],
+    );
+    expect(graph.reverse.get('src/gone.ts')![0]!.importer).toBe('src/consumer.ts');
+  });
+
+  it('resolves index barrels and .js→.ts specifiers', () => {
+    const graph = graphOf({
+      'src/barrel/index.ts': 'export * from "../leaf";',
+      'src/user.ts': 'import { x } from "./barrel/index.js";\nexport const u = x;',
+    });
+    expect(graph.reverse.get('src/barrel/index.ts')).toHaveLength(1);
+  });
+});
+
+describe('collectDependents: barrel symbol propagation', () => {
+  it('propagates touched symbols through export * from barrels', () => {
+    const graph = graphOf({
+      'src/leaf.ts': 'export const Foo = 1;\nexport const Bar = 2;',
+      'src/barrel.ts': 'export * from "./leaf";',
+      'test/foo.test.ts': 'import { Foo } from "../src/barrel";\ntest("f", () => {});',
+      'test/bar.test.ts': 'import { Bar } from "../src/barrel";\ntest("b", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/leaf.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map([['src/leaf.ts', new Set(['Foo'])]]),
+    });
+    expect(hits.has('test/foo.test.ts')).toBe(true);
+    expect(hits.has('test/bar.test.ts')).toBe(false);
+    // The barrel itself is a hit (symbols propagate through it).
+    expect(hits.get('src/barrel.ts')?.hops).toBe(1);
+  });
+
+  it('maps re-export renames: export { a as b } from', () => {
+    const graph = graphOf({
+      'src/leaf.ts': 'export const a = 1;',
+      'src/named.ts': 'export { a as renamed } from "./leaf";',
+      'test/user.test.ts': 'import { renamed } from "../src/named";\ntest("u", () => {});',
+      'test/other.test.ts': 'import { other } from "../src/other";\ntest("o", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/leaf.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map([['src/leaf.ts', new Set(['a'])]]),
+    });
+    expect(hits.has('test/user.test.ts')).toBe(true);
+  });
+
+  it('drops the symbol filter at plain import consumers', () => {
+    const graph = graphOf({
+      'src/leaf.ts': 'export const Foo = 1;\nexport const Bar = 2;',
+      'src/consumer.ts': 'import { Foo } from "./leaf";\nexport const c = Foo;',
+      'test/consumer.test.ts': 'import { c } from "../src/consumer";\ntest("c", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/leaf.ts'], {
+      maxHops: 3,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map([['src/leaf.ts', new Set(['Foo'])]]),
+    });
+    expect(hits.has('src/consumer.ts')).toBe(true);
+    expect(hits.has('test/consumer.test.ts')).toBe(true);
+    expect(hits.get('test/consumer.test.ts')?.symbolFiltered).toBe(true);
+  });
+
+  it('honours the hop limit', () => {
+    const graph = graphOf({
+      'src/a.ts': 'export const a = 1;',
+      'src/b.ts': 'import { a } from "./a"; export const b = a;',
+      'src/c.ts': 'import { b } from "./b"; export const c = b;',
+      'test/c.test.ts': 'import { c } from "../src/c"; test("c", () => {});',
+    });
+    const hits = collectDependents(graph, ['src/a.ts'], {
+      maxHops: 2,
+      fanOutThreshold: 25,
+      fanOutNeighborCap: 50,
+      touchedSymbols: new Map(),
+    });
+    expect(hits.has('src/b.ts')).toBe(true);
+    expect(hits.has('src/c.ts')).toBe(true);
+    expect(hits.has('test/c.test.ts')).toBe(false); // hop 3 exceeds limit
+  });
+
+  it('caps high fan-out round-robin across project buckets, tests exempt', () => {
+    const files: Record<string, string> = { 'src/hot.ts': 'export const hot = 1;' };
+    for (let i = 0; i < 8; i++) {
+      files[`pkg-a/file-${i}.ts`] = `import { hot } from "../src/hot"; export const x${i} = hot;`;
+      files[`pkg-b/file-${i}.ts`] = `import { hot } from "../src/hot"; export const y${i} = hot;`;
+    }
+    files['pkg-z/hot.test.ts'] = 'import { hot } from "../src/hot"; test("h", () => {});';
+    const graph = graphOf(files);
+    const hits = collectDependents(graph, ['src/hot.ts'], {
+      maxHops: 1,
+      fanOutThreshold: 3,
+      fanOutNeighborCap: 4,
+      touchedSymbols: new Map(),
+    });
+    const pkgA = [...hits.keys()].filter((f) => f.startsWith('pkg-a/')).length;
+    const pkgB = [...hits.keys()].filter((f) => f.startsWith('pkg-b/')).length;
+    // Round-robin: both buckets get a share, total capped at 4.
+    expect(pkgA).toBe(2);
+    expect(pkgB).toBe(2);
+    // Test files are never capped away.
+    expect(hits.has('pkg-z/hot.test.ts')).toBe(true);
+  });
+});
+
+describe('incremental cache', () => {
+  it('reuses unchanged entries and re-parses on mtime/size change', () => {
+    write('cache/a.ts', 'import { x } from "./leaf-x";\nexport const a = x;');
+    write('cache/leaf-x.ts', 'export const x = 1;');
+    const files = ['cache/a.ts', 'cache/leaf-x.ts'];
+    const universe = new Set(files);
+    const resolve = createRelativeResolver(universe);
+    const cache = emptyGraphCache();
+    updateGraphCache({ repoRoot: repo, cache, parseableFiles: files, resolve, universe });
+
+    expect(cache.files['cache/a.ts']?.edges).toHaveLength(1);
+    const mtimeBefore = cache.files['cache/a.ts']?.mtimeMs;
+
+    // No change → entry reused (mtimes equal after re-write of same content
+    // forced with new mtime triggers re-parse).
+    const again = updateGraphCache({
+      repoRoot: repo,
+      cache,
+      parseableFiles: files,
+      resolve,
+      universe,
+    });
+    expect(again.reverse.get('cache/leaf-x.ts')).toHaveLength(1);
+
+    // Content change → re-parse picks up new edge.
+    write(
+      'cache/a.ts',
+      'import { x } from "./leaf-x";\nimport { y } from "./leaf-y";\nexport const a = x + y;',
+    );
+    write('cache/leaf-y.ts', 'export const y = 2;');
+    universe.add('cache/leaf-y.ts');
+    updateGraphCache({
+      repoRoot: repo,
+      cache,
+      parseableFiles: [...files, 'cache/leaf-y.ts'],
+      resolve,
+      universe,
+    });
+    expect(cache.files['cache/a.ts']?.edges).toHaveLength(2);
+    expect(cache.files['cache/a.ts']?.mtimeMs).not.toBe(mtimeBefore);
+  });
+
+  it('runtime edges survive re-parsing and load/save round-trip', () => {
+    write('rt/test.ts', 'import "./base";\ntest("t", () => {});');
+    write('rt/base.ts', 'export const base = 1;');
+    write('rt/dyn.ts', 'export const dyn = 2;');
+    const files = ['rt/test.ts', 'rt/base.ts', 'rt/dyn.ts'];
+    const universe = new Set(files);
+    const cache: GraphCache = emptyGraphCache();
+    updateGraphCache({
+      repoRoot: repo,
+      cache,
+      parseableFiles: files,
+      resolve: createRelativeResolver(universe),
+      universe,
+    });
+    const added = mergeRuntimeEdges(
+      cache,
+      [{ importer: 'rt/test.ts', target: 'rt/dyn.ts' }],
+      universe,
+    );
+    expect(added).toBe(1);
+
+    const graph = updateGraphCache({
+      repoRoot: repo,
+      cache,
+      parseableFiles: files,
+      resolve: createRelativeResolver(universe),
+      universe,
+    });
+    const dynEdge = graph.reverse.get('rt/dyn.ts')?.find((e) => e.kind === 'runtime');
+    expect(dynEdge?.importer).toBe('rt/test.ts');
+
+    // Round-trip through disk.
+    const cachePath = join(repo, 'graph.json');
+    saveGraphCache(cachePath, cache);
+    const loaded = loadGraphCache(cachePath);
+    expect(loaded.files['rt/test.ts']?.edges.some((e) => e.runtime)).toBe(true);
+  });
+
+  it('merging duplicate runtime edges is idempotent', () => {
+    const cache: GraphCache = emptyGraphCache();
+    const universe = new Set(['a.ts', 'b.ts']);
+    cache.files['a.ts'] = { mtimeMs: 1, size: 1, edges: [] };
+    const edge = { importer: 'a.ts', target: 'b.ts' };
+    expect(mergeRuntimeEdges(cache, [edge], universe)).toBe(1);
+    expect(mergeRuntimeEdges(cache, [edge], universe)).toBe(0);
+  });
+
+  it('a corrupt cache file degrades to an empty cache', () => {
+    const cachePath = join(repo, 'corrupt.json');
+    writeFileSync(cachePath, '{not json');
+    expect(loadGraphCache(cachePath)).toEqual(emptyGraphCache());
+  });
+});
