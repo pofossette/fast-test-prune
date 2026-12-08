@@ -6,8 +6,11 @@
  *
  *   fast-test-prune --explain [--budget 15s] [--base <ref>] [--head <ref>] [--staged]
  *   fast-test-prune --json    (or FAST_TEST_PRUNE_JSON=1) — machine-readable plan
+ *   fast-test-prune init [--dry-run]
+ *   fast-test-prune report [--state-dir <dir>] [--json]
  *
- * Read-only: the CLI never writes to the state directory. Exit codes:
+ * The planner mode is read-only: the CLI never writes to the state directory
+ * (`init` is the only mode that modifies the repository). Exit codes:
  * 0 = plan computed (including fail-open fallbacks), 2 = usage error.
  */
 
@@ -16,6 +19,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createResolver, findTsconfigPaths, type ProjectContext } from './adapter/resolver.js';
 import { DEFAULT_STARTUP_MS, effectiveBudgetMs, resolveWorkers } from './adapter/session.js';
+import { runInit } from './commands/init.js';
+import { runReport } from './commands/report.js';
 import { computeCoChangeCached } from './core/cochange.js';
 import {
   getChangedFilesWithPatch,
@@ -57,10 +62,18 @@ export interface CliOptions {
 
 export class CliUsageError extends Error {}
 
-const USAGE = `Usage: fast-test-prune --explain [options]
+const USAGE = `Usage: fast-test-prune [--explain] [options]
+       fast-test-prune init [--dry-run]
+       fast-test-prune report [--state-dir <dir>] [--json]
 
 Runs the budget test-selection planner against the current working directory
 and prints the explain trace. Read-only: writes nothing.
+
+Subcommands:
+  init      Detect the repo setup and wire fast-test-prune into .gitignore and
+            a pre-push hook (idempotent; --dry-run previews without writing)
+  report    Summarize .fast-test-prune/stats.jsonl: run counts, estimated
+            wall-clock saved, Shadow Recall, and top missed files
 
 Options:
   --explain          Print the full recall/scoring/budget trace
@@ -257,6 +270,10 @@ function truthy(value: string | undefined): boolean {
  * Run the CLI. Returns the process exit code; output goes to `log`.
  */
 export function runCli(argv: readonly string[], cwd: string, log: (line: string) => void): number {
+  const [command, ...rest] = argv;
+  if (command === 'init') return runInit(rest, cwd, log);
+  if (command === 'report') return runReport(rest, cwd, log);
+
   let options: CliOptions;
   try {
     options = parseCliArgs(argv);
