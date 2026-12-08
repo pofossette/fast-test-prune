@@ -71,8 +71,8 @@
     "check:pack": "pnpm build && publint && npm pack --dry-run",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:native": "napi build --release --platform",
-    "test:native": "napi build --release && vitest run test/native.test.ts",
+    "build:native": "napi build --release --platform --cargo-cwd crates/budget-core --js false",
+    "test:native": "pnpm build:native && vitest run test/native.test.ts",
     "prepare": "husky"
   },
   "dependencies": {

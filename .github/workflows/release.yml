@@ -43,7 +43,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Build native binding (${{ matrix.target }})
-        run: pnpm exec napi build --release --target ${{ matrix.target }}
+        run: pnpm exec napi build --release --platform --target ${{ matrix.target }} --cargo-cwd crates/budget-core --js false
 
       - uses: actions/upload-artifact@v4
         with:
@@ -71,7 +71,7 @@ jobs:
       - run: pnpm check
       - run: pnpm typecheck
       - name: Build native core (host target)
-        run: pnpm exec napi build --release
+        run: pnpm exec napi build --release --platform --cargo-cwd crates/budget-core --js false
       - run: pnpm test
       - run: pnpm build
       - run: pnpm exec publint

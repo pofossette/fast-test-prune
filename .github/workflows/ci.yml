@@ -32,7 +32,7 @@ jobs:
       # Build the native core for the host so test/native.test.ts exercises
       # the Rust↔TS parity suite (the session then prefers the native path).
       - name: Build native core (host target)
-        run: pnpm exec napi build --release
+        run: pnpm exec napi build --release --platform --cargo-cwd crates/budget-core --js false
       - run: pnpm test
       - run: pnpm check:docs
       - run: pnpm check:pack
@@ -76,7 +76,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Build native binding (${{ matrix.target }})
-        run: pnpm exec napi build --release --target ${{ matrix.target }}
+        run: pnpm exec napi build --release --platform --target ${{ matrix.target }} --cargo-cwd crates/budget-core --js false
 
       - uses: actions/upload-artifact@v4
         with:

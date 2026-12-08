@@ -1,0 +1,10 @@
+# `cargo test` links the crate's NAPI exports into plain executables, but the
+# napi_* symbols are only provided by Node.js when the cdylib is loaded by a
+# Node process (napi-build sets `-undefined dynamic_lookup` for the cdylib on
+# macOS only). The Rust tests never call into Node, so let the linker leave
+# those symbols unresolved.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-args=-Wl,--unresolved-symbols=ignore-in-object-files"]
+
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-args=-Wl,-undefined,dynamic_lookup"]
