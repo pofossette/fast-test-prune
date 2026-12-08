@@ -45,7 +45,7 @@ pub const DEFAULT_FAN_OUT_THRESHOLD: usize = 25;
 pub const DEFAULT_FAN_OUT_NEIGHBOR_CAP: usize = 50;
 
 pub fn is_test_file(path: &str) -> bool {
-    const TEST_INFIXES: [&str; 2] = [".test.", ".spec."];
+    const TEST_INFIXES: [&str; 3] = [".test.", ".spec.", ".e2e."];
     const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
     for infix in TEST_INFIXES {
         for ext in EXTS {

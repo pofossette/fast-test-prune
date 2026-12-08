@@ -66,7 +66,7 @@ export function createRelativeResolver(universe: Set<string>): Resolver {
 
 // ── Path-literal weak edges ───────────────────────────────────────────
 
-const TEST_FILE_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const TEST_FILE_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 /**
  * Resolve path-like string literals found in a test file against the
@@ -82,7 +82,9 @@ function resolvePathLiterals(
   for (const literal of literals) {
     const candidates = literal.startsWith('.')
       ? [posix.normalize(posix.join(posix.dirname(file), literal))]
-      : [literal];
+      : // Root-absolute web paths (`/src/pages/login` in page.goto-style
+        // literals) are retried relative to the repo root.
+        [literal.startsWith('/') ? literal.slice(1) : literal];
     for (const base of candidates) {
       const hit = resolveCandidate(base, universe);
       if (hit !== undefined && hit !== file) targets.add(hit);
@@ -453,7 +455,7 @@ export const DEFAULT_COLLECT_OPTIONS: Omit<
   fanOutNeighborCap: 50,
 };
 
-const DEFAULT_TEST_RE = /\.(?:test|spec)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const DEFAULT_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 /** Default project bucket: the first two *directory* segments (e.g. `packages/foo`). */
 export function defaultBucketOf(path: string): string {

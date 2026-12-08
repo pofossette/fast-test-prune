@@ -18,6 +18,9 @@ describe('parseCliArgs', () => {
       parseCliArgs(['--explain', '--budget', '15s', '--base=origin/main', '--staged']),
     ).toEqual({
       explain: true,
+      list: false,
+      format: undefined,
+      execCmd: undefined,
       budget: '15s',
       base: 'origin/main',
       head: undefined,
