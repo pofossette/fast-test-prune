@@ -100,6 +100,19 @@ describe('parseModule: re-exports', () => {
     expect(parsed.imports[0]?.kind).toBe('reexport');
     expect(parsed.imports[0]?.names).toEqual(['Foo']);
   });
+
+  it('extracts static require() and jest.requireActual() calls', () => {
+    const parsed = parseModule(`
+      const React = require('react');
+      const helper = require('./helper');
+      const actual = jest.requireActual('./actual');
+    `);
+    expect(parsed.imports).toEqual([
+      { specifier: 'react', names: '*', kind: 'dynamic' },
+      { specifier: './helper', names: '*', kind: 'dynamic' },
+      { specifier: './actual', names: '*', kind: 'mock' },
+    ]);
+  });
 });
 
 describe('extractExportedSymbols', () => {

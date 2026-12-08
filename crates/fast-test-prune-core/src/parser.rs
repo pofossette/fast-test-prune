@@ -25,7 +25,7 @@ use oxc_span::SourceType;
 use crate::types::{EdgeKind, Names, ParsedImportOutput, ParsedModuleOutput};
 
 const MOCK_OBJECTS: [&str; 2] = ["vi", "jest"];
-const MOCK_METHODS: [&str; 4] = ["mock", "doMock", "importActual", "importMock"];
+const MOCK_METHODS: [&str; 5] = ["mock", "doMock", "importActual", "importMock", "requireActual"];
 
 const PRUNE_WATCH_MARKER: &str = "@prune-watch";
 
@@ -230,8 +230,20 @@ impl<'a> Visit<'a> for DynamicImportVisitor<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         // oxc always emits `import()` as an ImportExpression, so a
-        // CallExpression here is a regular call: look for vi.mock & friends.
-        if let Expression::StaticMemberExpression(member) = &call.callee {
+        // CallExpression here is a regular call: look for require() and vi.mock & friends.
+        if let Expression::Identifier(ident) = &call.callee {
+            if ident.name.as_str() == "require" {
+                if let Some(Argument::StringLiteral(lit)) = call.arguments.first() {
+                    self.imports.push(ParsedImportOutput {
+                        specifier: string_literal_value(lit),
+                        names: Names::Star,
+                        kind: EdgeKind::Dynamic,
+                        reexports: None,
+                        type_only: false,
+                    });
+                }
+            }
+        } else if let Expression::StaticMemberExpression(member) = &call.callee {
             if let Expression::Identifier(object) = &member.object {
                 let property = member.property.name.as_str();
                 if MOCK_OBJECTS.contains(&object.name.as_str()) && MOCK_METHODS.contains(&property)

@@ -96,7 +96,7 @@ function stringLiteralValue(
 }
 
 const MOCK_OBJECTS = new Set(['vi', 'jest']);
-const MOCK_METHODS = new Set(['mock', 'doMock', 'importActual', 'importMock']);
+const MOCK_METHODS = new Set(['mock', 'doMock', 'importActual', 'importMock', 'requireActual']);
 
 /** A string literal that looks like a relative or package path. */
 function isPathLiteral(value: string): boolean {
@@ -347,19 +347,23 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
       }
     } else if (node.type === 'CallExpression') {
       // oxc-parser always emits `import()` as an ImportExpression, so a
-      // CallExpression here is a regular call: look for vi.mock & friends.
+      // CallExpression here is a regular call: look for require() and vi.mock & friends.
       const specifier = stringLiteralValue(node.arguments[0]);
-      if (node.callee.type === 'MemberExpression' && specifier !== undefined) {
-        const callee = node.callee;
-        const object = callee.object.type === 'Identifier' ? callee.object.name : undefined;
-        const property = callee.property.type === 'Identifier' ? callee.property.name : undefined;
-        if (
-          object !== undefined &&
-          MOCK_OBJECTS.has(object) &&
-          property !== undefined &&
-          MOCK_METHODS.has(property)
-        ) {
-          imports.push({ specifier, names: '*', kind: 'mock' });
+      if (specifier !== undefined) {
+        if (node.callee.type === 'Identifier' && node.callee.name === 'require') {
+          imports.push({ specifier, names: '*', kind: 'dynamic' });
+        } else if (node.callee.type === 'MemberExpression') {
+          const callee = node.callee;
+          const object = callee.object.type === 'Identifier' ? callee.object.name : undefined;
+          const property = callee.property.type === 'Identifier' ? callee.property.name : undefined;
+          if (
+            object !== undefined &&
+            MOCK_OBJECTS.has(object) &&
+            property !== undefined &&
+            MOCK_METHODS.has(property)
+          ) {
+            imports.push({ specifier, names: '*', kind: 'mock' });
+          }
         }
       }
     } else if (node.type === 'Literal' && typeof node.value === 'string') {
