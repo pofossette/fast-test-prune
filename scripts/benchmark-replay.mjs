@@ -76,7 +76,7 @@ function ablationVariants() {
   for (const strategy of ['score', 'duration']) {
     variants.push({ name: `rank-${strategy}`, ranking: { strategy } });
   }
-  for (const durationExponent of [0.5, 0.35]) {
+  for (const durationExponent of [0.5, 0.35, 0.2, 0.15]) {
     variants.push({
       name: `rank-damped-${durationExponent}`,
       ranking: { strategy: 'density', durationExponent },

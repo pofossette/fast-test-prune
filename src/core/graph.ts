@@ -565,7 +565,7 @@ export const DEFAULT_COLLECT_OPTIONS: Omit<
   fanOutNeighborCap: 50,
 };
 
-const DEFAULT_TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const DEFAULT_TEST_RE = /[.-](?:test|spec|e2e)(?:\.[a-zA-Z0-9_-]+)*\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 /** Default project bucket: the first two *directory* segments (e.g. `packages/foo`). */
 export function defaultBucketOf(path: string): string {

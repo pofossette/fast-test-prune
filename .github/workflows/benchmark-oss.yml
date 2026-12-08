@@ -39,6 +39,8 @@ jobs:
           - vuejs/core
           - trpc/trpc
           - tanstack/router
+          - sveltejs/svelte
+          - nestjs/nest
     steps:
       - uses: actions/checkout@v4
         with:

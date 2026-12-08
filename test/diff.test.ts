@@ -199,6 +199,10 @@ describe('isTestFile', () => {
     expect(isTestFile('test/foo.test.ts')).toBe(true);
     expect(isTestFile('test/foo.spec.tsx')).toBe(true);
     expect(isTestFile('test/foo.test.mjs')).toBe(true);
+    expect(isTestFile('packages/react-reconciler/src/__tests__/ReactSuspense-test.js')).toBe(true);
+    expect(
+      isTestFile('packages/react-reconciler/src/__tests__/ReactSuspense-test.internal.js'),
+    ).toBe(true);
     expect(isTestFile('src/foo.ts')).toBe(false);
     expect(isTestFile('src/foo.testing.ts')).toBe(false);
   });

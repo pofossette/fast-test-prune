@@ -48,16 +48,27 @@ pub const DEFAULT_FAN_OUT_THRESHOLD: usize = 25;
 pub const DEFAULT_FAN_OUT_NEIGHBOR_CAP: usize = 50;
 
 pub fn is_test_file(path: &str) -> bool {
-    const TEST_INFIXES: [&str; 3] = [".test.", ".spec.", ".e2e."];
     const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
-    for infix in TEST_INFIXES {
-        for ext in EXTS {
-            if path.ends_with(&format!("{infix}{ext}")) {
-                return true;
-            }
-        }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem_with_flavors, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if !EXTS.contains(&ext) {
+        return false;
     }
-    false
+    const MARKERS: [&str; 6] = [".test", "-test", ".spec", "-spec", ".e2e", "-e2e"];
+    // Match `foo.test.ts`, `foo-test.js`, or `foo-test.internal.js`.
+    let base = stem_with_flavors
+        .split('.')
+        .next()
+        .unwrap_or(stem_with_flavors);
+    if MARKERS.iter().any(|m| base.ends_with(m)) {
+        return true;
+    }
+    stem_with_flavors
+        .split('.')
+        .skip(1)
+        .any(|seg| matches!(seg, "test" | "spec" | "e2e"))
 }
 
 /// Default project bucket: the first two *directory* segments (e.g. `packages/foo`).

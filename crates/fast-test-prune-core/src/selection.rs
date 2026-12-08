@@ -108,6 +108,19 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+fn strip_test_marker(file_stem: &str) -> &str {
+    const MARKERS: [&str; 6] = [".test", "-test", ".spec", "-spec", ".e2e", "-e2e"];
+    for marker in MARKERS {
+        for (idx, _) in file_stem.match_indices(marker) {
+            let after = &file_stem[idx + marker.len()..];
+            if after.is_empty() || after.starts_with('.') {
+                return &file_stem[..idx];
+            }
+        }
+    }
+    file_stem
+}
+
 fn stem(path: &str) -> &str {
     let base = basename(path);
     for ext in [
@@ -284,11 +297,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
     let mut tests_by_stem: HashMap<String, Vec<&str>> = HashMap::new();
     for file in &input.all_test_files {
         let file_stem = stem(file);
-        let test_stem = file_stem
-            .strip_suffix(".test")
-            .or_else(|| file_stem.strip_suffix(".spec"))
-            .or_else(|| file_stem.strip_suffix(".e2e"))
-            .unwrap_or(file_stem);
+        let test_stem = strip_test_marker(file_stem);
         tests_by_stem
             .entry(test_stem.to_string())
             .or_default()

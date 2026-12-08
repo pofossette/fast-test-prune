@@ -333,7 +333,7 @@ export interface TrackedFiles {
 }
 
 const SOURCE_RE = /\.(?:[cm]?tsx?|[cm]?jsx?)$/;
-const TEST_RE = /\.(?:test|spec|e2e)\.(?:[cm]?tsx?|[cm]?jsx?)$/;
+const TEST_RE = /[.-](?:test|spec|e2e)(?:\.[a-zA-Z0-9_-]+)*\.(?:[cm]?tsx?|[cm]?jsx?)$/;
 
 export function isTestFile(path: string): boolean {
   return TEST_RE.test(path);
