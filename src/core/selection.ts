@@ -32,7 +32,19 @@ import {
   DEFAULT_COLLECT_OPTIONS,
   defaultBucketOf,
 } from './graph.js';
-import type { BudgetPlan, ImportGraph, RankedTest, RecallReason, Selection } from './types.js';
+import type {
+  BudgetPlan,
+  ImportGraph,
+  PruningConstraints,
+  RankedTest,
+  RankingOptions,
+  RankingStrategy,
+  RecallChannels,
+  RecallReason,
+  RecallWeights,
+  ScoreFusion,
+  Selection,
+} from './types.js';
 
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:tsx?|jsx?|mjs)$/;
 
@@ -136,6 +148,12 @@ export interface SelectImpactedTestsInput {
   /** Caller rules take precedence over DEFAULT_RULES. */
   rules?: readonly AssociationRule[] | undefined;
   collectOptions?: Partial<Omit<CollectDependentsOptions, 'touchedSymbols'>> | undefined;
+  /** Recall channel switches (default: all enabled). */
+  channels?: RecallChannels | undefined;
+  /** Per-channel score weight overrides. */
+  weights?: RecallWeights | undefined;
+  /** Multi-channel score fusion (default: sublinear, factor 0.25). */
+  fusion?: ScoreFusion | undefined;
 }
 
 function basename(path: string): string {
@@ -186,9 +204,17 @@ function upsert(
   if (score > prev) existing.channelScores[reason.kind] = score;
 }
 
-function combineScores(channelScores: TestAccum['channelScores']): number {
+function combineScores(
+  channelScores: TestAccum['channelScores'],
+  fusion: ScoreFusion | undefined,
+): number {
   const ranked = Object.values(channelScores).sort((a, b) => b - a);
-  return (ranked[0] ?? 0) + SECOND_CHANNEL_BONUS * (ranked[1] ?? 0);
+  const mode = fusion?.mode ?? 'sublinear';
+  if (mode === 'sum') return ranked.reduce((sum, score) => sum + score, 0);
+  if (mode === 'max') return ranked[0] ?? 0;
+  return (
+    (ranked[0] ?? 0) + (fusion?.secondChannelFactor ?? SECOND_CHANNEL_BONUS) * (ranked[1] ?? 0)
+  );
 }
 
 function ruleMatches(rule: AssociationRule, path: string): boolean {
@@ -202,7 +228,24 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
   const hints: string[] = [];
   const matchedChanged = new Set<string>();
 
-  const rules: readonly AssociationRule[] = [...(input.rules ?? []), ...DEFAULT_RULES];
+  const channels = {
+    changedTest: input.channels?.changedTest ?? true,
+    nameMapping: input.channels?.nameMapping ?? true,
+    dependency: input.channels?.dependency ?? true,
+    configRules: input.channels?.configRules ?? true,
+  };
+  const weights = {
+    changedTest: input.weights?.changedTest ?? SCORE.changedTest,
+    nameMappingSamePath: input.weights?.nameMappingSameDir ?? SCORE.nameMappingSamePath,
+    nameMappingSameProject: input.weights?.nameMappingSamePkg ?? SCORE.nameMappingSameProject,
+    nameMappingCrossProject: input.weights?.nameMappingCrossPkg ?? SCORE.nameMappingCrossProject,
+    dependencyBase: input.weights?.dependencyBase ?? SCORE.dependencyBase,
+    dependencyHopPenalty: input.weights?.dependencyHopDecay ?? SCORE.dependencyHopPenalty,
+    ruleRecall: input.weights?.configRule ?? SCORE.ruleRecall,
+  };
+  const rules: readonly AssociationRule[] = channels.configRules
+    ? [...(input.rules ?? []), ...DEFAULT_RULES]
+    : [];
   const projects = input.projects ?? [];
   const prefixOf = (path: string): string | undefined => {
     const known = projects.find((p) => path.startsWith(p.prefix));
@@ -221,11 +264,13 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
   const graphCandidates: string[] = [...(input.extraGraphCandidates ?? [])];
   for (const file of input.changedFiles) {
     if (isTestFile(file)) {
-      upsert(tests, file, SCORE.changedTest, true, { kind: 'changed-test' });
-      matchedChanged.add(file);
+      if (channels.changedTest) {
+        upsert(tests, file, weights.changedTest, true, { kind: 'changed-test' });
+        matchedChanged.add(file);
+      }
       continue;
     }
-    const rule = rules.find((r) => ruleMatches(r, file));
+    const rule = channels.configRules ? rules.find((r) => ruleMatches(r, file)) : undefined;
     if (rule?.action === 'global') {
       globalReasons.push(`${file} (${rule.rule})`);
       matchedChanged.add(file);
@@ -236,7 +281,7 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
       continue;
     }
     if (rule?.action === 'recall') {
-      const score = rule.score ?? SCORE.ruleRecall;
+      const score = rule.score ?? weights.ruleRecall;
       const mandatory = rule.mandatory ?? true;
       for (const test of rule.tests ?? []) {
         if (testSet.has(test))
@@ -254,51 +299,61 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
       continue;
     }
     // Channel 1: path/name mapping, weighted by path affinity.
-    const name = stem(file);
-    if (/\.tsx?$/.test(file) && !GENERIC_BASENAMES.has(name)) {
-      const changedPrefix = prefixOf(file);
-      const changedDir = changedPrefix ? innerDir(file, changedPrefix) : '';
-      for (const test of testsByStem.get(name) ?? []) {
-        const testPrefix = prefixOf(test);
-        let score: number = SCORE.nameMappingCrossProject;
-        if (testPrefix !== undefined && testPrefix === changedPrefix) {
-          score =
-            innerDir(test, testPrefix) === changedDir
-              ? SCORE.nameMappingSamePath
-              : SCORE.nameMappingSameProject;
+    if (channels.nameMapping) {
+      const name = stem(file);
+      if (/\.tsx?$/.test(file) && !GENERIC_BASENAMES.has(name)) {
+        const changedPrefix = prefixOf(file);
+        const changedDir = changedPrefix ? innerDir(file, changedPrefix) : '';
+        for (const test of testsByStem.get(name) ?? []) {
+          const testPrefix = prefixOf(test);
+          let score: number = weights.nameMappingCrossProject;
+          if (testPrefix !== undefined && testPrefix === changedPrefix) {
+            score =
+              innerDir(test, testPrefix) === changedDir
+                ? weights.nameMappingSamePath
+                : weights.nameMappingSameProject;
+          }
+          upsert(tests, test, score, false, { kind: 'name-mapping', source: file });
+          matchedChanged.add(file);
         }
-        upsert(tests, test, score, false, { kind: 'name-mapping', source: file });
-        matchedChanged.add(file);
       }
     }
-    if (/\.(?:tsx?|jsx?|mjs|sql|json|ya?ml|proto|go)$/.test(file)) {
+    if (channels.dependency && /\.(?:tsx?|jsx?|mjs|sql|json|ya?ml|proto|go)$/.test(file)) {
       graphCandidates.push(file);
     }
   }
 
   // Channel 2: reverse dependency graph with symbol propagation.
-  const collectOptions: CollectDependentsOptions = {
-    ...DEFAULT_COLLECT_OPTIONS,
-    ...input.collectOptions,
-    touchedSymbols: input.touchedSymbols ?? new Map(),
-    isTest: isTestFile,
-    bucketOf: (path) => {
-      const known = projects.find((p) => path.startsWith(p.prefix));
-      return known?.prefix ?? defaultBucketOf(path);
-    },
-  };
-  const hits = collectDependents(input.graph, graphCandidates, collectOptions);
-  for (const hit of hits.values()) {
-    if (!testSet.has(hit.file)) continue;
-    upsert(tests, hit.file, SCORE.dependencyBase - SCORE.dependencyHopPenalty * hit.hops, false, {
-      kind: 'dependency',
-      source: hit.origin,
-      hops: hit.hops,
-      symbolFiltered: hit.symbolFiltered,
-    });
-  }
-  for (const file of graphCandidates) {
-    if ((input.graph.reverse.get(file)?.length ?? 0) > 0) matchedChanged.add(file);
+  if (channels.dependency) {
+    const collectOptions: CollectDependentsOptions = {
+      ...DEFAULT_COLLECT_OPTIONS,
+      ...input.collectOptions,
+      touchedSymbols: input.touchedSymbols ?? new Map(),
+      isTest: isTestFile,
+      bucketOf: (path) => {
+        const known = projects.find((p) => path.startsWith(p.prefix));
+        return known?.prefix ?? defaultBucketOf(path);
+      },
+    };
+    const hits = collectDependents(input.graph, graphCandidates, collectOptions);
+    for (const hit of hits.values()) {
+      if (!testSet.has(hit.file)) continue;
+      upsert(
+        tests,
+        hit.file,
+        weights.dependencyBase - weights.dependencyHopPenalty * hit.hops,
+        false,
+        {
+          kind: 'dependency',
+          source: hit.origin,
+          hops: hit.hops,
+          symbolFiltered: hit.symbolFiltered,
+        },
+      );
+    }
+    for (const file of graphCandidates) {
+      if ((input.graph.reverse.get(file)?.length ?? 0) > 0) matchedChanged.add(file);
+    }
   }
 
   // Non-source files inside a known project that produced no recall at all
@@ -319,7 +374,7 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
     globalReasons,
     tests: [...tests.entries()].map(([file, accum]) => ({
       file,
-      score: combineScores(accum.channelScores),
+      score: combineScores(accum.channelScores, input.fusion),
       mandatory: accum.mandatory,
       reasons: accum.reasons,
     })),
@@ -333,34 +388,105 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
 
 // ── Ranking & budget pruning ──────────────────────────────────────────
 
+export interface PlanOptions {
+  /** Ranking strategy (default: density). */
+  ranking?: RankingOptions | undefined;
+  /** Flexible pruning constraints alongside the time budget. */
+  pruning?: PruningConstraints | undefined;
+  /**
+   * Project bucket per test file for `pruning.perProjectMin`. Defaults to
+   * the two-segment heuristic when unset.
+   */
+  projectOf?: ((file: string) => string | undefined) | undefined;
+}
+
 export function planWithinBudget(
   selection: Selection,
   estimateMs: (file: string) => number,
   budgetMs: number,
+  options: PlanOptions = {},
 ): BudgetPlan {
+  const comparator = comparatorFor(options.ranking?.strategy ?? 'density');
+  const pruning = options.pruning ?? {};
   const ranked: RankedTest[] = selection.tests.map((t) => {
     const estimatedMs = Math.max(estimateMs(t.file), 1);
     return { ...t, estimatedMs, density: t.score / estimatedMs };
   });
 
-  const mandatory = ranked.filter((t) => t.mandatory);
-  const optional = ranked.filter((t) => !t.mandatory).sort(byDensityDescending);
+  const isProtected = (t: RankedTest): boolean =>
+    t.mandatory || (pruning.guaranteedScore !== undefined && t.score >= pruning.guaranteedScore);
+
+  const mandatory = ranked.filter(isProtected);
+  const droppedByScore = ranked.filter(
+    (t) => !isProtected(t) && pruning.minScore !== undefined && t.score < pruning.minScore,
+  );
+  const optional = ranked
+    .filter(
+      (t) => !isProtected(t) && (pruning.minScore === undefined || t.score >= pruning.minScore),
+    )
+    .sort(comparator);
 
   const run: RankedTest[] = [...mandatory];
-  const pruned: RankedTest[] = [];
+  const pruned: RankedTest[] = [...droppedByScore];
   let total = mandatory.reduce((sum, t) => sum + t.estimatedMs, 0);
-  for (const test of optional) {
-    if (total + test.estimatedMs <= budgetMs) {
-      run.push(test);
-      total += test.estimatedMs;
-    } else {
-      pruned.push(test);
+  // maxTests is a hard cap on selected files; protected tests are exempt
+  // (mandatory means never pruned) but count toward the cap.
+  const capReached = () => pruning.maxTests !== undefined && run.length >= pruning.maxTests;
+  const take = (t: RankedTest): void => {
+    run.push(t);
+    total += t.estimatedMs;
+  };
+
+  let index = 0;
+  // Per-project reserves claim their slots before the global budget fills.
+  if (pruning.perProjectMin !== undefined && pruning.perProjectMin > 0) {
+    const projectOf = options.projectOf ?? defaultBucketOf;
+    const reserved = new Map<string, number>();
+    const rest: RankedTest[] = [];
+    for (const test of optional) {
+      const project = projectOf(test.file) ?? '';
+      const count = reserved.get(project) ?? 0;
+      if (count < pruning.perProjectMin && !capReached()) {
+        reserved.set(project, count + 1);
+        take(test);
+      } else {
+        rest.push(test);
+      }
+    }
+    optional.length = 0;
+    optional.push(...rest);
+  }
+  // minTests: the top-N ranked tests run even when the budget is exceeded.
+  if (pruning.minTests !== undefined) {
+    while (run.length < pruning.minTests && index < optional.length && !capReached()) {
+      take(optional[index++]!);
     }
   }
-  // Fail-fast ordering: highest risk density first (the most likely failure
-  // per invested second runs in the first second).
-  run.sort(byDensityDescending);
+  for (; index < optional.length; index++) {
+    const test = optional[index]!;
+    if (capReached() || total + test.estimatedMs > budgetMs) {
+      pruned.push(test);
+    } else {
+      take(test);
+    }
+  }
+  // Fail-fast ordering: highest-ranked first (the most likely failure per
+  // invested second runs in the first second, under the default density
+  // strategy).
+  run.sort(comparator);
   return { run, pruned, estimatedTotalMs: total, budgetMs };
+}
+
+function comparatorFor(strategy: RankingStrategy): (a: RankedTest, b: RankedTest) => number {
+  switch (strategy) {
+    case 'score':
+      return (a, b) => b.score - a.score || b.density - a.density || a.file.localeCompare(b.file);
+    case 'duration':
+      return (a, b) =>
+        a.estimatedMs - b.estimatedMs || b.score - a.score || a.file.localeCompare(b.file);
+    default:
+      return byDensityDescending;
+  }
 }
 
 function byDensityDescending(a: RankedTest, b: RankedTest): number {

@@ -35,12 +35,14 @@
    - 限制反向遍历跳数上限（如 `maxHops`）；
    - 对高扇出公共节点引入**分项目轮询保底（Project Round-Robin Cap）**，防止单一子项目占满预算。
 4. **多路融合打分与风险密度排序**
-   - 亚线性融合：`topScore + 0.25 * secondChannelScore`，避免单路重复计分，同时让多路交叉命中优于偶然同名。
+   - 亚线性融合：`topScore + 0.25 * secondChannelScore`，避免单路重复计分，同时让多路交叉命中优于偶然同名；`fusion.mode` 可切换为 `sum`（全部相加）或 `max`（只取最高通道），`fusion.secondChannelFactor` 调整次通道系数。
+   - 各通道打分可通过 `weights` 覆盖（`changedTest` / `nameMappingSameDir` / `nameMappingSamePkg` / `nameMappingCrossPkg` / `dependencyBase` / `dependencyHopDecay` / `configRule`）；整条召回通道可通过 `channels` 关闭（`changedTest` / `nameMapping` / `dependency` / `configRules`）。
    - 风险密度：`density = score / estimatedDurationMs`。
    - 冷启动耗时估算：无历史数据时按文件字节数做有界线性估算；有真实耗时后使用 EMA（指数移动平均）更新。
 5. **并发折算与预算截断**
    - 将墙钟预算扣除 Vitest 启动/project 初始化固定开销后，按有效并发 worker 数折算为单文件耗时之和上限；
-   - `mandatory` 测试优先保留（即使单独超出预算也不裁剪），其余按 `density` 降序贪心装入。
+   - `mandatory` 测试优先保留（即使单独超出预算也不裁剪），其余按 `ranking.strategy` 排序贪心装入：`density`（默认，score/耗时）、`score`（纯分数优先）或 `duration`（最便宜优先）；
+   - 时间预算之外支持柔性裁剪约束 `pruning`：`minScore`（低分丢弃）、`guaranteedScore`（高分不可裁剪）、`minTests`（至少 top-N，允许超预算）、`maxTests`（文件数硬上限，mandatory 豁免）、`perProjectMin`（每个受影响项目保底 N 个，先于全局预算分配）。
 
 ---
 

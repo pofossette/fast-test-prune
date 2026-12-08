@@ -21,13 +21,18 @@ export {
 // Core, vitest-free building blocks (usable for offline backtests).
 export {
   type DiffFiles,
+  type DiffWithPatch,
   getChangedFiles,
+  getChangedFilesWithPatch,
   isTestFile,
   listTrackedFiles,
   type PrePushRange,
   parseNameStatusDiff,
+  parsePatchDiff,
   parsePrePushStdin,
+  snapshotTrackedFiles,
   type TrackedFiles,
+  type TrackedFilesSnapshot,
   touchedSymbolsOf,
 } from './core/diff.js';
 export {
@@ -37,6 +42,7 @@ export {
 export {
   buildImportGraph,
   type CollectDependentsOptions,
+  cachedExportsOf,
   collectDependents,
   createRelativeResolver,
   DEFAULT_COLLECT_OPTIONS,
@@ -60,6 +66,7 @@ export {
 export {
   type AssociationRule,
   DEFAULT_RULES,
+  type PlanOptions,
   type ProjectInfo,
   planWithinBudget,
   type SelectImpactedTestsInput,
@@ -83,11 +90,17 @@ export {
   type EdgeKind,
   formatReason,
   type ImportGraph,
+  type PruningConstraints,
   parseBudgetMs,
   type RankedTest,
+  type RankingOptions,
+  type RankingStrategy,
+  type RecallChannels,
   type RecallReason,
+  type RecallWeights,
   type RepoPath,
   type ReverseEdge,
+  type ScoreFusion,
   type SelectedTest,
   type Selection,
 } from './core/types.js';

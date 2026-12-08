@@ -223,4 +223,181 @@ describe('planWithinBudget: risk density ordering & pruning', () => {
     );
     expect(plan.run.map((t) => t.file)).toEqual(['fast.test.ts', 'mid.test.ts']);
   });
+
+  it('minScore drops weak tests before budgeting', () => {
+    const plan = planWithinBudget(selection, (f) => estimates[f]!, 100_000, {
+      pruning: { minScore: 70 },
+    });
+    const files = plan.run.map((t) => t.file);
+    expect(files).toContain('fast.test.ts');
+    expect(files).toContain('slow.test.ts');
+    expect(files).toContain('must.test.ts'); // mandatory survives the filter
+    expect(files).not.toContain('mid.test.ts');
+    expect(plan.pruned.map((t) => t.file)).toEqual(['mid.test.ts']);
+  });
+
+  it('guaranteedScore makes high scorers unprunable', () => {
+    const plan = planWithinBudget(
+      { ...selection, tests: selection.tests.filter((t) => !t.mandatory) },
+      (f) => estimates[f]!,
+      100, // fits nothing on its own
+      { pruning: { guaranteedScore: 85 } },
+    );
+    expect(plan.run.map((t) => t.file)).toEqual(['slow.test.ts']); // score 90 ≥ 85
+    expect(plan.pruned.map((t) => t.file).sort()).toEqual(['fast.test.ts', 'mid.test.ts']);
+  });
+
+  it('minTests keeps the top-N ranked tests even over budget', () => {
+    const plan = planWithinBudget(
+      { ...selection, tests: selection.tests.filter((t) => !t.mandatory) },
+      (f) => estimates[f]!,
+      100,
+      { pruning: { minTests: 2 } },
+    );
+    // Density order: fast (0.8), mid (0.2), slow (0.01).
+    expect(plan.run.map((t) => t.file)).toEqual(['fast.test.ts', 'mid.test.ts']);
+    expect(plan.pruned.map((t) => t.file)).toEqual(['slow.test.ts']);
+  });
+
+  it('maxTests hard-caps the selected files', () => {
+    const plan = planWithinBudget(
+      { ...selection, tests: selection.tests.filter((t) => !t.mandatory) },
+      (f) => estimates[f]!,
+      100_000,
+      { pruning: { maxTests: 2 } },
+    );
+    expect(plan.run.map((t) => t.file)).toEqual(['fast.test.ts', 'mid.test.ts']);
+    expect(plan.pruned.map((t) => t.file)).toEqual(['slow.test.ts']);
+  });
+
+  it('perProjectMin reserves tests per project before the budget fills', () => {
+    const crossProject = {
+      ...selection,
+      tests: [
+        { file: 'packages/a/x.test.ts', score: 90, mandatory: false, reasons: [] },
+        { file: 'packages/a/y.test.ts', score: 85, mandatory: false, reasons: [] },
+        { file: 'packages/b/z.test.ts', score: 80, mandatory: false, reasons: [] },
+      ],
+    };
+    const cost: Record<string, number> = {
+      'packages/a/x.test.ts': 600,
+      'packages/a/y.test.ts': 600,
+      'packages/b/z.test.ts': 600,
+    };
+    const plan = planWithinBudget(crossProject, (f) => cost[f]!, 650, {
+      pruning: { perProjectMin: 1 },
+    });
+    const files = plan.run.map((t) => t.file);
+    // Without the reserve, x (600) fills the 650 budget and z never runs.
+    expect(files).toContain('packages/b/z.test.ts');
+  });
+
+  it('ranking strategies change the budget-claim order', () => {
+    const noMandatory = { ...selection, tests: selection.tests.filter((t) => !t.mandatory) };
+    const byScore = planWithinBudget(noMandatory, (f) => estimates[f]!, 100_000, {
+      ranking: { strategy: 'score' },
+    });
+    expect(byScore.run.map((t) => t.file)).toEqual(['slow.test.ts', 'fast.test.ts', 'mid.test.ts']);
+    const byDuration = planWithinBudget(noMandatory, (f) => estimates[f]!, 100_000, {
+      ranking: { strategy: 'duration' },
+    });
+    expect(byDuration.run.map((t) => t.file)).toEqual([
+      'fast.test.ts',
+      'mid.test.ts',
+      'slow.test.ts',
+    ]);
+  });
+});
+
+describe('selectImpactedTests: configurable channels, weights, fusion', () => {
+  const input = {
+    allTestFiles: ALL_TESTS,
+    graph: emptyGraph(),
+    projects: PROJECTS,
+  };
+
+  it('channels.nameMapping: false disables name recall', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      changedFiles: ['packages/foo/src/bar.ts'],
+      channels: { nameMapping: false },
+    });
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('channels.changedTest: false disables self-recall', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      changedFiles: ['packages/foo/test/baz.test.ts'],
+      channels: { changedTest: false },
+    });
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('channels.configRules: false disables build-critical global fallback', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      changedFiles: ['package.json'],
+      channels: { configRules: false },
+    });
+    expect(selection.global).toBe(false);
+  });
+
+  it('channels.dependency: false skips graph traversal', () => {
+    const graph: ImportGraph = {
+      reverse: new Map([
+        [
+          'packages/foo/src/widget.ts',
+          [{ importer: 'packages/foo/test/baz.test.ts', names: ['widget'], kind: 'import' }],
+        ],
+      ]),
+      files: new Set(),
+    };
+    const selection = selectImpactedTests({
+      changedFiles: ['packages/foo/src/widget.ts'],
+      allTestFiles: ALL_TESTS,
+      graph,
+      projects: PROJECTS,
+      touchedSymbols: new Map(),
+      channels: { dependency: false },
+    });
+    expect(selection.tests).toHaveLength(0);
+  });
+
+  it('weights override the channel scores', () => {
+    const selection = selectImpactedTests({
+      ...input,
+      changedFiles: ['packages/foo/src/bar.ts'],
+      weights: { nameMappingSameDir: 55, nameMappingCrossPkg: 5 },
+    });
+    const byFile = new Map(selection.tests.map((t) => [t.file, t]));
+    expect(byFile.get('packages/foo/test/bar.test.ts')?.score).toBe(55);
+    expect(byFile.get('packages/other/test/bar.test.ts')?.score).toBe(5);
+  });
+
+  it('fusion modes: sum adds channels, max keeps only the top', () => {
+    const graph: ImportGraph = {
+      reverse: new Map([
+        [
+          'packages/foo/src/widget.ts',
+          [{ importer: 'apps/web/test/widget.test.ts', names: ['widget'], kind: 'import' }],
+        ],
+      ]),
+      files: new Set(),
+    };
+    const base = {
+      changedFiles: ['packages/foo/src/widget.ts'],
+      allTestFiles: ['apps/web/test/widget.test.ts'],
+      graph,
+      projects: PROJECTS,
+      touchedSymbols: new Map(),
+    };
+    // dependency hop1 = 80, name-mapping cross = 25.
+    expect(selectImpactedTests(base).tests[0]?.score).toBe(80 + 0.25 * 25);
+    expect(selectImpactedTests({ ...base, fusion: { mode: 'sum' } }).tests[0]?.score).toBe(105);
+    expect(selectImpactedTests({ ...base, fusion: { mode: 'max' } }).tests[0]?.score).toBe(80);
+    expect(
+      selectImpactedTests({ ...base, fusion: { secondChannelFactor: 0.5 } }).tests[0]?.score,
+    ).toBe(80 + 0.5 * 25);
+  });
 });

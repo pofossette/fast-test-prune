@@ -62,6 +62,28 @@ export default defineConfig({
     vitestBudget({
       budget: '15s',
       // 可选：构建关键配置或自定义规则表
+      // rules: [{ rule: 'deploy-config', match: /^k8s\//, action: 'recall', testMatch: /deploy/ }],
+
+      // 以下全部可选，默认值与历史行为一致：
+      // 召回通道开关（默认全部开启）
+      // channels: { changedTest: true, nameMapping: true, dependency: true, configRules: true },
+      // 通道打分权重
+      // weights: {
+      //   changedTest: 100, nameMappingSameDir: 85, nameMappingSamePkg: 70,
+      //   nameMappingCrossPkg: 25, dependencyBase: 100, dependencyHopDecay: 20, configRule: 70,
+      // },
+      // 多通道证据融合：'sublinear'（默认，top + 0.25 × 次通道）| 'sum' | 'max'
+      // fusion: { mode: 'sublinear', secondChannelFactor: 0.25 },
+      // 预算领取顺序：'density'（默认，score/耗时）| 'score' | 'duration'
+      // ranking: { strategy: 'density' },
+      // 时间预算之外的柔性裁剪约束
+      // pruning: {
+      //   minTests: 5,           // 至少保留 top-N，允许超出预算
+      //   maxTests: 50,          // 选中文件数硬上限（mandatory 豁免）
+      //   minScore: 30,          // 低于该分的非 mandatory 测试直接丢弃
+      //   guaranteedScore: 95,   // 达到该分即不可裁剪
+      //   perProjectMin: 1,      // 每个受影响项目至少保留 N 个测试
+      // },
     }),
   ],
 });
@@ -83,6 +105,11 @@ Vitest 自身的 CLI 会拒绝未知 flag，因此溯源链另提供独立入口
 npx vitest-budget --explain --budget 15s            # 工作区 diff（默认）
 npx vitest-budget --explain --base origin/main      # 分支区间 diff
 npx vitest-budget --explain --staged                # 暂存区 diff
+
+# 可调召回/打分/排序/裁剪（与插件配置一一对应）：
+npx vitest-budget --explain --disable-channel nameMapping --weight dependencyBase=120 \
+  --fusion sum --ranking score --min-tests 5 --max-tests 50 --min-score 30 \
+  --guaranteed-score 95 --per-project-min 1
 ```
 
 CLI 只读不改：不会写入 `.vitest-budget/` 状态目录。

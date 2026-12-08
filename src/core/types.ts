@@ -47,7 +47,7 @@ export type RecallReason =
 export interface SelectedTest {
   /** Repo-relative test file path. */
   file: RepoPath;
-  /** Combined score: top channel + 0.25 × second channel. */
+  /** Combined score, fused per `ScoreFusion` (default: top + 0.25 × second channel). */
   score: number;
   /** Mandatory tests run regardless of the remaining budget. */
   mandatory: boolean;
@@ -77,6 +77,85 @@ export interface BudgetPlan {
   pruned: RankedTest[];
   estimatedTotalMs: number;
   budgetMs: number;
+}
+
+// ── Selection tuning (all optional; defaults preserve prior behavior) ──
+
+/** Recall channel switches — a disabled channel recalls nothing. */
+export interface RecallChannels {
+  /** A changed test file recalls itself (mandatory). Default true. */
+  changedTest?: boolean;
+  /** `src/foo/bar.ts` ↔ `bar.test.ts` name mapping. Default true. */
+  nameMapping?: boolean;
+  /** Reverse dependency graph traversal. Default true. */
+  dependency?: boolean;
+  /**
+   * Declarative association rules (built-in defaults + caller rules),
+   * including build-critical config → global full-suite. Default true.
+   */
+  configRules?: boolean;
+}
+
+/** Per-channel score weights (defaults in parentheses). */
+export interface RecallWeights {
+  /** Changed test file recalls itself (100). */
+  changedTest?: number;
+  /** Name mapping, same project + same relative dir (85). */
+  nameMappingSameDir?: number;
+  /** Name mapping, same project (70). */
+  nameMappingSamePkg?: number;
+  /** Name mapping, cross-project (25). */
+  nameMappingCrossPkg?: number;
+  /** Dependency score before hop decay (100). */
+  dependencyBase?: number;
+  /** Score subtracted per dependency hop (20). */
+  dependencyHopDecay?: number;
+  /** Default score for rule-recalled tests (70). */
+  configRule?: number;
+}
+
+/** How multi-channel evidence for one test fuses into a single score. */
+export interface ScoreFusion {
+  /**
+   * - `sublinear` (default): top channel + secondChannelFactor × second channel
+   * - `sum`: all channel scores added
+   * - `max`: top channel only
+   */
+  mode?: 'sublinear' | 'sum' | 'max';
+  /** Second-channel weight for `sublinear` mode. Default 0.25. */
+  secondChannelFactor?: number;
+}
+
+export type RankingStrategy = 'density' | 'score' | 'duration';
+
+export interface RankingOptions {
+  /**
+   * Order in which tests claim the budget:
+   * - `density` (default): score / estimatedMs — max risk caught per second
+   * - `score`: highest fused score first, regardless of cost
+   * - `duration`: cheapest tests first — max test count per budget
+   */
+  strategy?: RankingStrategy;
+}
+
+/** Flexible pruning constraints applied alongside the time budget. */
+export interface PruningConstraints {
+  /** Keep at least the top-N ranked tests even when the budget is exceeded. */
+  minTests?: number;
+  /**
+   * Hard cap on the number of selected test files. Applies to non-protected
+   * tests only — mandatory tests are never pruned.
+   */
+  maxTests?: number;
+  /** Drop non-mandatory tests scoring below this before budgeting. */
+  minScore?: number;
+  /** Tests scoring at or above this are unprunable (like mandatory). */
+  guaranteedScore?: number;
+  /**
+   * Reserve at least N tests per affected project (the selector's
+   * `projectOf` bucket) before the global budget fills.
+   */
+  perProjectMin?: number;
 }
 
 // ── Budget parsing ────────────────────────────────────────────────────

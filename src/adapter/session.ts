@@ -20,6 +20,7 @@ import {
 } from '../core/diff.js';
 import {
   cachedExportsOf,
+  defaultBucketOf,
   emptyGraphCache,
   type GraphCache,
   graphFromCache,
@@ -42,7 +43,16 @@ import {
   mergeDurations,
   saveDurations,
 } from '../core/state.js';
-import type { BudgetPlan, ImportGraph, Selection } from '../core/types.js';
+import type {
+  BudgetPlan,
+  ImportGraph,
+  PruningConstraints,
+  RankingOptions,
+  RecallChannels,
+  RecallWeights,
+  ScoreFusion,
+  Selection,
+} from '../core/types.js';
 import { parseBudgetMs } from '../core/types.js';
 import { createResolver, extractProjectContexts, type ProjectContext } from './resolver.js';
 
@@ -60,6 +70,16 @@ export interface BudgetPluginOptions {
   startupMs?: number;
   /** Declarative recall rules, applied before the built-in defaults. */
   rules?: AssociationRule[];
+  /** Recall channel switches (default: all enabled). */
+  channels?: RecallChannels;
+  /** Per-channel score weight overrides. */
+  weights?: RecallWeights;
+  /** Multi-channel score fusion (default: sublinear, factor 0.25). */
+  fusion?: ScoreFusion;
+  /** Budget-claim order (default: density). */
+  ranking?: RankingOptions;
+  /** Flexible pruning constraints alongside the time budget. */
+  pruning?: PruningConstraints;
   /** Diff base ref (env VITEST_BUDGET_BASE wins). Default: worktree diff vs HEAD. */
   base?: string;
   /** Diff head ref (env VITEST_BUDGET_HEAD wins). Default 'HEAD'. */
@@ -118,26 +138,6 @@ export interface PlannedSession {
 const DEFAULT_STATE_DIR = '.vitest-budget';
 const DEFAULT_STARTUP_MS = 2_000;
 const DEFAULT_SHADOW_BUDGET_MS = 15_000;
-
-/** Spec-independent selection inputs (see BudgetSession.prewarm). */
-interface WarmState {
-  mode: BudgetMode;
-  budgetMs: number | null;
-  projects: ProjectInfo[];
-  contexts: ProjectContext[];
-  durationStore: DurationStore;
-  graphCache: GraphCache;
-  /** Already-final when graph is null (fail-open / empty-diff branches). */
-  selection: Selection | null;
-  plan: BudgetPlan | null;
-  universe: Set<string>;
-  graph: ImportGraph | null;
-  touchedSymbols: Map<string, Set<string> | null>;
-  changedFiles: string[];
-  deletedFiles: string[];
-  /** Wall time spent computing this warm state. */
-  durationMs: number;
-}
 
 function truthy(value: string | undefined): boolean {
   return value === '1' || value === 'true';
@@ -397,6 +397,9 @@ export class BudgetSession {
         projects,
         rules: this.options.rules,
         collectOptions,
+        channels: this.options.channels,
+        weights: this.options.weights,
+        fusion: this.options.fusion,
       });
       // Deleted files report alongside changed ones (they recall via
       // surviving importers).
@@ -408,6 +411,12 @@ export class BudgetSession {
           selection,
           (file) => durationForMs(durationStore, file, fileBytes(this.repoRoot, file)),
           budget,
+          {
+            ranking: this.options.ranking,
+            pruning: this.options.pruning,
+            projectOf: (path) =>
+              projects.find((p) => path.startsWith(p.prefix))?.prefix ?? defaultBucketOf(path),
+          },
         );
       }
     }

@@ -23,8 +23,56 @@ describe('parseCliArgs', () => {
       head: undefined,
       staged: true,
       help: false,
+      channels: {},
+      weights: {},
+      fusion: {},
+      ranking: {},
+      pruning: {},
     });
     expect(parseCliArgs(['--head', 'HEAD~2']).head).toBe('HEAD~2');
+  });
+
+  it('parses tuning flags', () => {
+    const options = parseCliArgs([
+      '--disable-channel=nameMapping',
+      '--disable-channel',
+      'configRules',
+      '--weight',
+      'dependencyBase=120',
+      '--weight=changedTest=90',
+      '--fusion',
+      'sum',
+      '--fusion-factor=0.5',
+      '--ranking',
+      'score',
+      '--min-tests=3',
+      '--max-tests',
+      '50',
+      '--min-score=30',
+      '--guaranteed-score',
+      '95',
+      '--per-project-min=2',
+    ]);
+    expect(options.channels).toEqual({ nameMapping: false, configRules: false });
+    expect(options.weights).toEqual({ dependencyBase: 120, changedTest: 90 });
+    expect(options.fusion).toEqual({ mode: 'sum', secondChannelFactor: 0.5 });
+    expect(options.ranking).toEqual({ strategy: 'score' });
+    expect(options.pruning).toEqual({
+      minTests: 3,
+      maxTests: 50,
+      minScore: 30,
+      guaranteedScore: 95,
+      perProjectMin: 2,
+    });
+  });
+
+  it('rejects invalid tuning values', () => {
+    expect(() => parseCliArgs(['--disable-channel', 'bogus'])).toThrowError(/unknown channel/);
+    expect(() => parseCliArgs(['--weight', 'bogus=1'])).toThrowError(/unknown weight/);
+    expect(() => parseCliArgs(['--weight', 'changedTest=abc'])).toThrowError(/invalid number/);
+    expect(() => parseCliArgs(['--fusion', 'bogus'])).toThrowError(/unknown fusion mode/);
+    expect(() => parseCliArgs(['--ranking', 'bogus'])).toThrowError(/unknown ranking strategy/);
+    expect(() => parseCliArgs(['--min-tests', 'x'])).toThrowError(/invalid number/);
   });
 
   it('rejects unknown arguments and missing values', () => {
