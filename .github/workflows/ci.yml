@@ -56,11 +56,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-latest (arm64) builds the aarch64 target natively;
-          # macos-13 (x64) is kept for the x86_64 target — `macos-14` is
-          # not supported on this runner pool.
+          # macos-latest (arm64) builds the aarch64 target natively and
+          # cross-builds x86_64 via `rustup target add` (macos-13/14 hosted
+          # runners are retired on this pool — jobs queue indefinitely).
           - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-13 }
+          - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
