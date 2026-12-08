@@ -10,7 +10,7 @@
  * 0 = plan computed (including fail-open fallbacks), 2 = usage error.
  */
 
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createResolver, findTsconfigPaths, type ProjectContext } from './adapter/resolver.js';
@@ -91,6 +91,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         break;
       case '--staged':
         options.staged = true;
+        break;
+      case '--':
         break;
       case '-h':
       case '--help':
@@ -223,8 +225,15 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
   return 0;
 }
 
-const invokedAsScript =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedAsScript = (() => {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+})();
 
 if (invokedAsScript) {
   try {
