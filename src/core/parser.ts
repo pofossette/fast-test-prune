@@ -36,6 +36,12 @@ export interface ParsedImport {
   kind: EdgeKind;
   /** For kind 'reexport': imported name → re-exported name. */
   reexports?: Record<string, string>;
+  /**
+   * True when the whole declaration is type-only (`import type …`,
+   * `export type … from`, or every specifier is an inline `type`). Mixed
+   * value/type declarations stay value edges.
+   */
+  typeOnly?: boolean;
 }
 
 export interface ParsedModule {
@@ -264,10 +270,19 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
             names.push(moduleExportName(spec.imported));
           }
         }
+        // `import type …` at the declaration level, or every named specifier
+        // carrying an inline `type` modifier (`import { type A, type B }`).
+        const typeOnly =
+          stmt.importKind === 'type' ||
+          (stmt.specifiers.length > 0 &&
+            stmt.specifiers.every(
+              (spec) => spec.type === 'ImportSpecifier' && spec.importKind === 'type',
+            ));
         imports.push({
           specifier,
           names: namespace || names.length === 0 ? '*' : names,
           kind: 'import',
+          ...(typeOnly ? { typeOnly: true } : {}),
         });
         break;
       }
@@ -276,7 +291,12 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
         if (specifier === undefined) break;
         // Covers both `export * from` and `export * as ns from` — the
         // namespace re-export makes the concrete names unknowable anyway.
-        imports.push({ specifier, names: '*', kind: 'reexport-all' });
+        imports.push({
+          specifier,
+          names: '*',
+          kind: 'reexport-all',
+          ...(stmt.exportKind === 'type' ? { typeOnly: true } : {}),
+        });
         break;
       }
       case 'ExportNamedDeclaration': {
@@ -289,11 +309,16 @@ export function parseModule(content: string, filename = 'module.ts'): ParsedModu
             names.push(imported);
             reexports[imported] = moduleExportName(spec.exported);
           }
+          const typeOnly =
+            stmt.exportKind === 'type' ||
+            (stmt.specifiers.length > 0 &&
+              stmt.specifiers.every((spec) => spec.exportKind === 'type'));
           imports.push({
             specifier,
             names: names.length > 0 ? names : '*',
             kind: 'reexport',
             reexports,
+            ...(typeOnly ? { typeOnly: true } : {}),
           });
         } else if (stmt.declaration !== null) {
           collectDeclarationNames(stmt.declaration, exports);

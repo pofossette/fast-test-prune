@@ -12,6 +12,7 @@ import {
   loadDurations,
   loadPinnedTests,
   mergeDurations,
+  mergeFailureRates,
   reconcileShadow,
   type StatsRecord,
   saveDurations,
@@ -195,5 +196,60 @@ describe('reconcileShadow', () => {
     const reconciliation = reconcileShadow(globalSelection, plan, ['test/x.test.ts']);
     expect(reconciliation.caught).toEqual(['test/x.test.ts']);
     expect(reconciliation.recall).toBe(1);
+  });
+});
+
+describe('failure-rate prior (failureRates EMA)', () => {
+  it('first outcome becomes the rate; later outcomes smooth via EMA', () => {
+    const store = emptyDurationStore();
+    mergeFailureRates(store, { 'a.test.ts': 1 });
+    expect(store.failureRates?.['a.test.ts']).toBe(1);
+    // 1 × 0.7 + 0 × 0.3
+    mergeFailureRates(store, { 'a.test.ts': 0 });
+    expect(store.failureRates?.['a.test.ts']).toBeCloseTo(0.7, 4);
+    mergeFailureRates(store, { 'a.test.ts': 0 });
+    expect(store.failureRates?.['a.test.ts']).toBeCloseTo(0.49, 4);
+    // A passing test starts at 0 — no boost for never-failing files.
+    mergeFailureRates(store, { 'b.test.ts': 0 });
+    expect(store.failureRates?.['b.test.ts']).toBe(0);
+  });
+
+  it('is a no-op for empty outcomes and keeps the field absent until used', () => {
+    const store = emptyDurationStore();
+    mergeFailureRates(store, {});
+    expect(store.failureRates).toBeUndefined();
+  });
+
+  it('load/save round-trips failureRates and stays backward compatible', () => {
+    const path = join(dir, 'durations-with-rates.json');
+    const store = emptyDurationStore();
+    store.durations['x.test.ts'] = 100;
+    mergeFailureRates(store, { 'x.test.ts': 1, 'y.test.ts': 0 });
+    saveDurations(path, store);
+    const loaded = loadDurations(path);
+    expect(loaded.failureRates?.['x.test.ts']).toBe(1);
+    expect(loaded.failureRates?.['y.test.ts']).toBe(0);
+
+    // Old durations.json without the field loads unchanged.
+    writeFileSync(
+      join(dir, 'legacy.json'),
+      JSON.stringify({ version: 1, updatedAt: '', durations: { 'x.test.ts': 5 } }),
+    );
+    expect(loadDurations(join(dir, 'legacy.json')).failureRates).toBeUndefined();
+  });
+
+  it('drops invalid rates on load', () => {
+    writeFileSync(
+      join(dir, 'bad-rates.json'),
+      JSON.stringify({
+        version: 1,
+        updatedAt: '',
+        durations: { 'x.test.ts': 5 },
+        failureRates: { 'ok.test.ts': 0.5, 'neg.test.ts': -0.1, 'big.test.ts': 2, nan: 'x' },
+      }),
+    );
+    expect(loadDurations(join(dir, 'bad-rates.json')).failureRates).toEqual({
+      'ok.test.ts': 0.5,
+    });
   });
 });

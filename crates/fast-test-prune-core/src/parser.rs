@@ -15,8 +15,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
     Argument, ArrayPattern, ArrayPatternElement, BindingPattern, CallExpression, Declaration,
-    Expression, ImportDeclarationSpecifier, ImportExpression, ModuleExportName, ObjectPattern,
-    Statement, StringLiteral,
+    Expression, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind, ModuleExportName,
+    ObjectPattern, Statement, StringLiteral,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -222,6 +222,7 @@ impl<'a> Visit<'a> for DynamicImportVisitor<'_> {
                 names: Names::Star,
                 kind: EdgeKind::Dynamic,
                 reexports: None,
+                type_only: false,
             });
         }
         walk::walk_import_expression(self, expr);
@@ -241,6 +242,7 @@ impl<'a> Visit<'a> for DynamicImportVisitor<'_> {
                             names: Names::Star,
                             kind: EdgeKind::Mock,
                             reexports: None,
+                            type_only: false,
                         });
                     }
                 }
@@ -285,6 +287,15 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
                         }
                     }
                 }
+                // `import type …` at the declaration level, or every named
+                // specifier carrying an inline `type` modifier.
+                let type_only = decl.import_kind == ImportOrExportKind::Type || {
+                    let specifiers: Vec<_> = decl.specifiers.iter().flatten().collect();
+                    !specifiers.is_empty()
+                        && specifiers.iter().all(|spec| {
+                            matches!(spec, ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind == ImportOrExportKind::Type)
+                        })
+                };
                 imports.push(ParsedImportOutput {
                     specifier,
                     names: if namespace || names.is_empty() {
@@ -294,6 +305,7 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
                     },
                     kind: EdgeKind::Import,
                     reexports: None,
+                    type_only,
                 });
             }
             Statement::ExportAllDeclaration(decl) => {
@@ -304,6 +316,7 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
                     names: Names::Star,
                     kind: EdgeKind::ReexportAll,
                     reexports: None,
+                    type_only: decl.export_kind == ImportOrExportKind::Type,
                 });
             }
             Statement::ExportFromDeclaration(decl) => {
@@ -315,6 +328,12 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
                     names.push(imported.clone());
                     reexports.insert(imported, module_export_name(&spec.exported));
                 }
+                let type_only = decl.export_kind == ImportOrExportKind::Type
+                    || (!decl.specifiers.is_empty()
+                        && decl
+                            .specifiers
+                            .iter()
+                            .all(|spec| spec.export_kind == ImportOrExportKind::Type));
                 imports.push(ParsedImportOutput {
                     specifier: string_literal_value(&decl.source),
                     names: if names.is_empty() {
@@ -324,6 +343,7 @@ pub fn parse_module(content: &str, filename: &str) -> ParsedModuleOutput {
                     },
                     kind: EdgeKind::Reexport,
                     reexports: Some(reexports),
+                    type_only,
                 });
             }
             Statement::ExportDeclaration(decl) => {
@@ -447,6 +467,31 @@ mod tests {
         for name in ["a", "f", "default", "b", "T", "I"] {
             assert!(parsed.exports.contains(&name.to_string()), "missing {name}");
         }
+    }
+
+    #[test]
+    fn marks_type_only_imports_and_reexports() {
+        let parsed = parse_module(
+            "import type { T } from './a';\nimport { type U, type V } from './b';\nimport { type W, x } from './c';\nimport { y } from './d';\nexport type * from './e';\nexport type { Z } from './f';\nexport { q } from './g';",
+            "x.ts",
+        );
+        let type_only: Vec<(&str, bool)> = parsed
+            .imports
+            .iter()
+            .map(|i| (i.specifier.as_str(), i.type_only))
+            .collect();
+        assert_eq!(
+            type_only,
+            vec![
+                ("./a", true),
+                ("./b", true),
+                ("./c", false), // mixed value/type stays a value edge
+                ("./d", false),
+                ("./e", true),
+                ("./f", true),
+                ("./g", false),
+            ]
+        );
     }
 
     #[test]

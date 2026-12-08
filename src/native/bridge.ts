@@ -77,6 +77,7 @@ function edgesToNative(edges: readonly ReverseEdge[]): NativeReverseEdge[] {
       kind: edge.kind,
     };
     if (edge.reexports !== undefined) out.reexports = edge.reexports;
+    if (edge.typeOnly !== undefined) out.typeOnly = edge.typeOnly;
     return out;
   });
 }
@@ -122,6 +123,15 @@ export function selectImpactedTestsNative(input: SelectImpactedTestsInput): Sele
     channels: input.channels ?? {},
     weights: input.weights ?? {},
     fusion: input.fusion ?? {},
+    lockfileChanges: Object.fromEntries(
+      [...(input.lockfileChanges ?? new Map<string, readonly string[]>())].map(([file, pkgs]) => [
+        file,
+        [...pkgs],
+      ]),
+    ),
+    ...(input.ignoreTypeImports !== undefined
+      ? { ignoreTypeImports: input.ignoreTypeImports }
+      : {}),
   });
 }
 
@@ -153,6 +163,10 @@ export function planWithinBudgetNative(
       ? { startupMs: options.parallelism.startupMs }
       : {}),
     ...(options.parallelism?.workers !== undefined ? { workers: options.parallelism.workers } : {}),
+    ...(options.failureRates !== undefined ? { failureRates: options.failureRates } : {}),
+    ...(options.failurePriorWeight !== undefined
+      ? { failurePriorWeight: options.failurePriorWeight }
+      : {}),
   });
 }
 

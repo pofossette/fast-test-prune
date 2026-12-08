@@ -38,6 +38,9 @@ pub struct CollectOptions {
     pub fan_out_neighbor_cap: usize,
     /// changed file → its touched exported symbols (None = unknown).
     pub touched_symbols: HashMap<String, Option<HashSet<String>>>,
+    /// Exclude type-only edges (`import type` / `export type … from`) from
+    /// the traversal. Default false.
+    pub ignore_type_imports: bool,
 }
 
 pub const DEFAULT_MAX_HOPS: u32 = 3;
@@ -346,10 +349,12 @@ pub fn collect_dependents(
         // `runtime` edges belong to the isolated runtime-only channel; they
         // must never participate in dependency traversal (their '*' names
         // would destroy barrel denoising). `path-literal` edges may only be
-        // traversed once per path (no literal→literal chaining).
+        // traversed once per path (no literal→literal chaining). Type-only
+        // edges are excluded when `ignoreTypeImports` is enabled.
         let candidates: Vec<&ReverseEdge> = raw_neighbors
             .iter()
             .filter(|edge| edge.kind != EdgeKind::Runtime)
+            .filter(|edge| !options.ignore_type_imports || !edge.type_only)
             .filter(|edge| !via_literal || edge.kind != EdgeKind::PathLiteral)
             .collect();
         let mut filtered_here = false;
@@ -427,6 +432,7 @@ mod tests {
             names,
             kind,
             reexports: None,
+            type_only: false,
         }
     }
 
@@ -444,6 +450,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            ignore_type_imports: false,
         }
     }
 
@@ -452,6 +459,49 @@ mod tests {
             reverse: edges.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ignore_type_imports_excludes_type_only_edges() {
+        let graph = graph(vec![(
+            "src/leaf.ts",
+            vec![
+                ReverseEdge {
+                    importer: "test/types.test.ts".to_string(),
+                    names: Names::Star,
+                    kind: EdgeKind::Import,
+                    reexports: None,
+                    type_only: true,
+                },
+                edge(
+                    "test/value.test.ts",
+                    Names::List(vec!["leaf".into()]),
+                    EdgeKind::Import,
+                ),
+            ],
+        )]);
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf.ts".to_string()],
+            &CollectOptions {
+                ignore_type_imports: true,
+                ..options(&[])
+            },
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(!hits.contains_key("test/types.test.ts"));
+        assert!(hits.contains_key("test/value.test.ts"));
+
+        // Default (false): the type-only edge is traversed as usual.
+        let hits = collect_dependents(
+            &graph,
+            &["src/leaf.ts".to_string()],
+            &options(&[]),
+            &is_test_file,
+            &default_bucket_of,
+        );
+        assert!(hits.contains_key("test/types.test.ts"));
     }
 
     #[test]
@@ -671,6 +721,7 @@ mod tests {
                     names: Names::List(vec!["a".into()]),
                     kind: EdgeKind::Reexport,
                     reexports: Some(reexports),
+                    type_only: false,
                 }],
             ),
             (

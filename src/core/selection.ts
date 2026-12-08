@@ -42,6 +42,7 @@ import {
   collectDependents,
   DEFAULT_COLLECT_OPTIONS,
   defaultBucketOf,
+  NPM_NODE_PREFIX,
   PARSEABLE_RE,
 } from './graph.js';
 import type {
@@ -55,6 +56,7 @@ import type {
   RecallChannels,
   RecallReason,
   RecallWeights,
+  RepoPath,
   ScoreFusion,
   Selection,
 } from './types.js';
@@ -221,6 +223,20 @@ export interface SelectImpactedTestsInput {
   weights?: RecallWeights | undefined;
   /** Multi-channel score fusion (default: noisy-or). */
   fusion?: ScoreFusion | undefined;
+  /**
+   * Precise lockfile recall, pre-computed by the caller (see lockfile.ts):
+   * changed lockfile → confidently extracted npm package names. A listed
+   * lockfile bypasses the build-critical global rule and instead recalls the
+   * tests that transitively import those packages (`npm:<pkg>` virtual
+   * nodes). Absent (or missing entries) keeps the global fallback.
+   */
+  lockfileChanges?: ReadonlyMap<RepoPath, readonly string[]> | undefined;
+  /**
+   * Exclude type-only edges (`import type` / `export type … from`) from the
+   * reverse dependency traversal. Default false (safe: type changes recall
+   * exactly like value changes).
+   */
+  ignoreTypeImports?: boolean | undefined;
 }
 
 function basename(path: string): string {
@@ -356,6 +372,23 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
       }
       continue;
     }
+    // Precise lockfile recall: the caller vouches the changed package names
+    // were confidently extracted (see lockfile.ts) — recall the tests that
+    // transitively import them instead of running the full suite. When the
+    // lockfile is absent from this map, the build-critical global rule below
+    // stays in charge (fail open).
+    const lockfilePackages = input.lockfileChanges?.get(file);
+    if (lockfilePackages !== undefined) {
+      for (const pkg of lockfilePackages) {
+        const node = `${NPM_NODE_PREFIX}${pkg}`;
+        if (!candidateSet.has(node)) {
+          candidateSet.add(node);
+          graphCandidates.push(node);
+        }
+      }
+      matchedChanged.add(file);
+      continue;
+    }
     const rule = channels.configRules ? rules.find((r) => ruleMatches(r, file)) : undefined;
     if (rule?.action === 'global') {
       globalReasons.push(`${file} (${rule.rule})`);
@@ -477,6 +510,9 @@ export function selectImpactedTests(input: SelectImpactedTestsInput): Selection 
         return known?.prefix ?? defaultBucketOf(path);
       },
     };
+    if (input.ignoreTypeImports !== undefined) {
+      collectOptions.ignoreTypeImports = input.ignoreTypeImports;
+    }
     const hits = collectDependents(input.graph, graphCandidates, collectOptions);
     for (const hit of hits.values()) {
       if (!testSet.has(hit.file)) continue;
@@ -579,6 +615,26 @@ export interface PlanOptions {
    * `estimatedWallMs = startupMs + max(maxFileMs, totalMs / workers)`.
    */
   parallelism?: { startupMs?: number; workers?: number } | undefined;
+  /**
+   * EMA failure-rate prior per test file in [0, 1] (see state.ts
+   * `failureRates`): recently failing tests get a gentle score boost so real
+   * regressions claim budget first, without starving the rest.
+   */
+  failureRates?: Readonly<Record<string, number>> | undefined;
+  /**
+   * Boost strength: effective score = score × (1 + weight × failureRate).
+   * Default 0.5 (a always-failing test scores up to 1.5×); 0 disables.
+   */
+  failurePriorWeight?: number | undefined;
+}
+
+/** Default failure-rate prior strength (mirrors the Rust plan.rs port). */
+export const DEFAULT_FAILURE_PRIOR_WEIGHT = 0.5;
+
+/** Failure-rate prior boost: score × (1 + weight × clamp(rate, 0, 1)). */
+function applyFailurePrior(score: number, rate: number | undefined, weight: number): number {
+  if (rate === undefined || !Number.isFinite(rate) || weight <= 0) return score;
+  return score * (1 + weight * Math.min(Math.max(rate, 0), 1));
 }
 
 export function planWithinBudget(
@@ -590,9 +646,11 @@ export function planWithinBudget(
   const comparator = comparatorFor(options.ranking?.strategy ?? 'density');
   const pruning = options.pruning ?? {};
   const wallCapMs = options.wallCapMs;
+  const priorWeight = options.failurePriorWeight ?? DEFAULT_FAILURE_PRIOR_WEIGHT;
   const ranked: RankedTest[] = selection.tests.map((t) => {
     const estimatedMs = Math.max(estimateMs(t.file), 1);
-    return { ...t, estimatedMs, density: t.score / estimatedMs };
+    const score = applyFailurePrior(t.score, options.failureRates?.[t.file], priorWeight);
+    return { ...t, score, estimatedMs, density: score / estimatedMs };
   });
 
   const isProtected = (t: RankedTest): boolean =>

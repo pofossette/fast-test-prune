@@ -187,7 +187,9 @@ describe('native parity: selectImpactedTests', () => {
           ],
         ]),
       },
-    ]) {
+      // Type-only edges excluded from dependency traversal.
+      { ignoreTypeImports: true },
+    ] satisfies Partial<SelectImpactedTestsInput>[]) {
       const input: SelectImpactedTestsInput = { ...baseInput(), ...overrides };
       expect(normalizeSelection(selectImpactedTestsNative(input))).toEqual(
         normalizeSelection(selectImpactedTests(input)),
@@ -221,6 +223,86 @@ describe('native parity: selectImpactedTests', () => {
       );
     }
   });
+
+  nativeIt('ignoreTypeImports excludes type-only edges identically', () => {
+    const graph: ImportGraph = {
+      reverse: new Map([
+        [
+          'packages/foo/src/types.ts',
+          [
+            {
+              importer: 'packages/foo/test/bar.test.ts',
+              names: '*',
+              kind: 'import',
+              typeOnly: true,
+            },
+            {
+              importer: 'packages/foo/test/baz.test.ts',
+              names: ['T'],
+              kind: 'import',
+            },
+          ],
+        ],
+      ]),
+      files: new Set(),
+    };
+    for (const ignoreTypeImports of [undefined, false, true]) {
+      const input: SelectImpactedTestsInput = {
+        changedFiles: ['packages/foo/src/types.ts'],
+        allTestFiles: ['packages/foo/test/bar.test.ts', 'packages/foo/test/baz.test.ts'],
+        graph,
+        projects: PROJECTS,
+        ...(ignoreTypeImports !== undefined ? { ignoreTypeImports } : {}),
+      };
+      expect(normalizeSelection(selectImpactedTestsNative(input))).toEqual(
+        normalizeSelection(selectImpactedTests(input)),
+      );
+      if (ignoreTypeImports === true) {
+        expect(selectImpactedTests(input).tests.map((t) => t.file)).toEqual([
+          'packages/foo/test/baz.test.ts',
+        ]);
+      }
+    }
+  });
+
+  nativeIt('lockfileChanges recall npm:<pkg> importers identically', () => {
+    const graph: ImportGraph = {
+      reverse: new Map([
+        ['npm:lodash', [{ importer: 'packages/foo/src/util.ts', names: '*', kind: 'import' }]],
+        [
+          'packages/foo/src/util.ts',
+          [
+            {
+              importer: 'packages/foo/test/baz.test.ts',
+              names: ['util'],
+              kind: 'import',
+            },
+          ],
+        ],
+      ]),
+      files: new Set(),
+    };
+    for (const lockfileChanges of [
+      undefined,
+      new Map([['pnpm-lock.yaml', ['lodash']]]),
+      new Map([['pnpm-lock.yaml', ['left-pad']]]),
+    ] satisfies (Map<string, string[]> | undefined)[]) {
+      const input: SelectImpactedTestsInput = {
+        changedFiles: ['pnpm-lock.yaml'],
+        allTestFiles: ALL_TESTS,
+        graph,
+        projects: PROJECTS,
+        ...(lockfileChanges !== undefined ? { lockfileChanges } : {}),
+      };
+      const ts = selectImpactedTests(input);
+      const rust = selectImpactedTestsNative(input);
+      expect(normalizeSelection(rust)).toEqual(normalizeSelection(ts));
+      if (lockfileChanges !== undefined) {
+        // Precise recall never triggers the build-critical global fallback.
+        expect(ts.global).toBe(false);
+      }
+    }
+  });
 });
 
 describe('native parity: planWithinBudget', () => {
@@ -250,6 +332,10 @@ describe('native parity: planWithinBudget', () => {
       { wallCapMs: 450 },
       { pruning: { perProjectMin: 1 }, wallCapMs: 900 },
       { parallelism: { startupMs: 500, workers: 2 } },
+      // EMA failure-rate prior: gentle boost for recently failing tests.
+      { failureRates: { 'packages/foo/test/other.test.ts': 1 } },
+      { failureRates: { 'packages/foo/test/bar.test.ts': 0.6 }, failurePriorWeight: 0.3 },
+      { failureRates: { 'packages/foo/test/bar.test.ts': 1 }, failurePriorWeight: 0 },
     ]) {
       const ts = planWithinBudget(selection, estimate, 2500, options);
       const rust = planWithinBudgetNative(selectionNative, estimate, 2500, options);
@@ -277,6 +363,10 @@ describe('native parity: parseModule', () => {
       'export const a = 1;\nexport function f() {}\nexport default class {}\nexport { a as b };\nexport type T = string;\nexport interface I {}\nexport enum E { X }',
     ],
     [
+      'type-imports.ts',
+      "import type { T } from './types';\nimport type Def from './def';\nimport { type A, type B } from './inline';\nimport { type C, v } from './mixed';\nexport type { U } from './rt';\nexport type * from './ra';\nexport { type W } from './rin';\nexport { type X, y } from './rmix';",
+    ],
+    [
       'literals.test.ts',
       "const p = '../src/util';\nconst q = 'packages/x/src/y';\nconst s = 'no path here';\nimport { z } from './mod';",
     ],
@@ -297,12 +387,14 @@ describe('native parity: parseModule', () => {
         names: i.names,
         kind: i.kind,
         reexports: i.reexports,
+        typeOnly: i.typeOnly ?? false,
       }));
       const rustImports = rust.imports.map((i) => ({
         specifier: i.specifier,
         names: i.names,
         kind: i.kind,
         reexports: i.reexports,
+        typeOnly: i.typeOnly ?? false,
       }));
       expect(rustImports, filename).toEqual(tsImports);
       expect([...rust.exports].sort(), filename).toEqual([...ts.exports].sort());

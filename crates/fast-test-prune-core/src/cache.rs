@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::parser::parse_module;
 use crate::selection::is_parseable;
-use crate::types::{EdgeKind, Names};
+use crate::types::{is_false, EdgeKind, Names};
 
 const CACHE_VERSION: u32 = 3;
 
@@ -56,6 +56,10 @@ pub struct CachedEdge {
     /// so a skipped field would decode as garbage (`UnexpectedEnd`).
     #[serde(default)]
     pub reexports: Option<BTreeMap<String, String>>,
+    /// Type-only edge (`import type` / `export type … from`). Never skipped
+    /// during serialization (bincode, see above).
+    #[serde(default)]
+    pub type_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +125,8 @@ pub struct ParsedEdgeOutput {
     pub kind: EdgeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reexports: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub type_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -223,6 +229,7 @@ pub fn update_graph_cache(
                             reexports: import
                                 .reexports
                                 .map(|r| r.into_iter().collect::<BTreeMap<_, _>>()),
+                            type_only: import.type_only,
                         }
                     })
                     .collect();
@@ -274,6 +281,7 @@ pub fn update_graph_cache(
                             names: parts_to_names(edge.star, edge.names.clone()),
                             kind: edge.kind,
                             reexports: edge.reexports.clone(),
+                            type_only: edge.type_only,
                         })
                         .collect(),
                     exports: entry.exports.clone(),

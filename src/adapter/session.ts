@@ -31,6 +31,7 @@ import {
   updateGraphCache,
   watchGlobsFromCache,
 } from '../core/graph.js';
+import { lockfilePackageChanges } from '../core/lockfile.js';
 import {
   type AssociationRule,
   type ProjectInfo,
@@ -44,6 +45,7 @@ import {
   loadDurations,
   loadPinnedTests,
   mergeDurations,
+  mergeFailureRates,
   saveDurations,
   savePinnedTests,
   updatePinnedTests,
@@ -113,6 +115,17 @@ export interface BudgetPluginOptions {
   staged?: boolean;
   /** Print the full explain trace after selection. */
   explain?: boolean;
+  /**
+   * Exclude type-only edges (`import type` / `export type … from`) from the
+   * reverse dependency traversal. Default false (safe).
+   */
+  ignoreTypeImports?: boolean;
+  /**
+   * Failure-rate prior strength: effective score = score × (1 + weight ×
+   * failureRate), using the EMA failure rates recorded in durations.json.
+   * Default 0.5; 0 disables the prior.
+   */
+  failurePriorWeight?: number;
 }
 
 export type BudgetMode = 'off' | 'budget' | 'shadow';
@@ -141,6 +154,11 @@ interface WarmState {
   touchedSymbols: Map<string, Set<string> | null>;
   /** Capped git co-change edges (null when disabled or git unavailable). */
   coChange: Map<string, CoChangeTarget[]> | null;
+  /**
+   * Precise lockfile recall: changed lockfile → confidently extracted npm
+   * package names (undefined = fail open to the build-critical global rule).
+   */
+  lockfileChanges: Map<string, string[]> | undefined;
   /** Milliseconds spent computing this state (excludes plan() finalize). */
   durationMs: number;
 }
@@ -319,7 +337,13 @@ export class BudgetSession {
 
     const base: Omit<
       WarmState,
-      'selection' | 'plan' | 'universe' | 'graph' | 'touchedSymbols' | 'coChange'
+      | 'selection'
+      | 'plan'
+      | 'universe'
+      | 'graph'
+      | 'touchedSymbols'
+      | 'coChange'
+      | 'lockfileChanges'
     > = {
       mode,
       budgetMs,
@@ -351,6 +375,7 @@ export class BudgetSession {
         graph: null,
         touchedSymbols: new Map(),
         coChange: null,
+        lockfileChanges: undefined,
         changedFiles: [],
         deletedFiles: [],
         durationMs: performance.now() - startedAt,
@@ -372,6 +397,7 @@ export class BudgetSession {
         graph: null,
         touchedSymbols: new Map(),
         coChange: null,
+        lockfileChanges: undefined,
         changedFiles: [],
         deletedFiles: [],
         durationMs: performance.now() - startedAt,
@@ -405,6 +431,9 @@ export class BudgetSession {
       graph,
       touchedSymbols,
       coChange: this.coChangeEdges(join(stateDirAbs, 'cochange.json')),
+      // Precise lockfile recall: undefined fails open to the build-critical
+      // global rule (unparseable diff, empty package set, added lockfile).
+      lockfileChanges: lockfilePackageChanges(repoRoot, diffOptions, diff.changed),
       changedFiles: diff.changed,
       deletedFiles: diff.deleted,
       durationMs: performance.now() - startedAt,
@@ -492,6 +521,8 @@ export class BudgetSession {
         channels: this.options.channels,
         weights: this.options.weights,
         fusion: this.options.fusion,
+        lockfileChanges: warm.lockfileChanges,
+        ignoreTypeImports: this.options.ignoreTypeImports,
       };
       const native = getNativeBinding();
       selection = native
@@ -518,6 +549,9 @@ export class BudgetSession {
           // budget can never fit.
           wallCapMs: Math.max(wallBudgetMs - startupMs, 1_000),
           parallelism: { startupMs, workers },
+          // EMA failure-rate prior: recently failing tests claim budget first.
+          failureRates: durationStore.failureRates,
+          failurePriorWeight: this.options.failurePriorWeight,
         };
         plan = native
           ? planWithinBudgetNative(selection, estimate, budget, planOptions)
@@ -544,10 +578,18 @@ export class BudgetSession {
     return this.planned;
   }
 
-  /** Persist durations (EMA merge) back to durations.json. */
-  writeDurations(planned: PlannedSession, observed: Record<string, number>): void {
-    if (Object.keys(observed).length === 0) return;
+  /**
+   * Persist durations (EMA merge) and pass/fail outcomes (failure-rate EMA
+   * prior) back to durations.json.
+   */
+  writeDurations(
+    planned: PlannedSession,
+    observed: Record<string, number>,
+    outcomes?: Record<string, 0 | 1>,
+  ): void {
+    if (Object.keys(observed).length === 0 && Object.keys(outcomes ?? {}).length === 0) return;
     mergeDurations(planned.durationStore, observed);
+    if (outcomes !== undefined) mergeFailureRates(planned.durationStore, outcomes);
     saveDurations(
       join(planned.repoRoot, planned.stateDir, 'durations.json'),
       planned.durationStore,

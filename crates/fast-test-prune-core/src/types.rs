@@ -5,6 +5,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// serde `skip_serializing_if` helper for `bool` fields defaulting to false.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Import edge names: `'*'` (whole module surface) or the concrete names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Names {
@@ -89,6 +94,10 @@ pub struct ReverseEdge {
     /// For kind 'reexport': imported name → re-exported name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reexports: Option<HashMap<String, String>>,
+    /// Type-only edge (`import type` / `export type … from`); excluded from
+    /// traversal when `ignoreTypeImports` is enabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub type_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -246,6 +255,8 @@ pub struct CollectOptionsInput {
     pub max_hops: Option<u32>,
     pub fan_out_threshold: Option<usize>,
     pub fan_out_neighbor_cap: Option<usize>,
+    /// Exclude type-only edges from the dependency traversal (default false).
+    pub ignore_type_imports: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -323,6 +334,12 @@ pub struct PlanSelectionInput {
     pub pinned_tests: Vec<String>,
     /// Test file → self-declared `// @prune-watch` globs.
     pub watch_globs: HashMap<String, Vec<String>>,
+    /// Precise lockfile recall: changed lockfile → confidently extracted npm
+    /// package names (bypasses the build-critical global decision, which is
+    /// pre-matched on the JS side and simply absent for these files).
+    pub lockfile_changes: HashMap<String, Vec<String>>,
+    /// Exclude type-only edges from the dependency traversal (default false).
+    pub ignore_type_imports: Option<bool>,
 }
 
 /// A co-change recall target with its smoothed, time-decayed confidence.
@@ -369,6 +386,10 @@ pub struct PlanWithinBudgetInput {
     pub startup_ms: Option<f64>,
     /// Effective worker count, for the estimatedWallMs report.
     pub workers: Option<f64>,
+    /// EMA failure-rate prior per test file (0..1).
+    pub failure_rates: HashMap<String, f64>,
+    /// Prior strength: score × (1 + weight × failureRate). Default 0.5.
+    pub failure_prior_weight: Option<f64>,
 }
 
 // ── Diff & parse IO types ─────────────────────────────────────────────
@@ -396,6 +417,10 @@ pub struct ParsedImportOutput {
     pub kind: EdgeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reexports: Option<HashMap<String, String>>,
+    /// True when the whole declaration is type-only (`import type …`,
+    /// `export type … from`, or every specifier is an inline `type`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub type_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
