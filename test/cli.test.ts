@@ -188,4 +188,16 @@ describe('runCli', () => {
     run(['--explain']);
     expect(existsSync(join(repo, '.fast-test-prune'))).toBe(false);
   });
+
+  it('routes the init subcommand', () => {
+    const { code, output } = run(['init', '--dry-run']);
+    expect(code).toBe(0);
+    expect(output).toContain('[dry-run]');
+  });
+
+  it('routes the report subcommand', () => {
+    const { code, output } = run(['report']);
+    expect(code).toBe(0);
+    expect(output).toContain('no stats found');
+  });
 });
