@@ -1,96 +1,51 @@
 # 推进路线图（Roadmap）
 
-`fast-test-prune` 采用“先在真实大型 Monorepo 闭环验证算法有效性，再抽离通用插件并双仓验证”的四阶段推进策略。
+`fast-test-prune`（原 `vitest-plugin-budget`）采用“先在真实大型 Monorepo 闭环验证算法有效性，再抽离通用插件与 Rust 原生内核”的演进策略。
 
 ---
 
-## 阶段一：内核补漏 + CI 影子对账（TrapMap 现有脚本闭环，1~2 天）
+## 已完成里程碑（v0.1 基础能力）
 
-### 目标
-
-在 TrapMap 现有的 `scripts/test-impact-select.ts` 与 `scripts/test-impact/` 基础上完成算法补漏，并在 CI 全量测试后接入 Shadow Mode，用真实失败样本验证召回率。
-
-### 关键动作
-
-- [ ] 核对并补全静态图与召回边界：
-  - Barrel 重导出符号传播（`export * from` / `export { a as b } from`）的边界测试与修复；
-  - 删除文件（`D`）作为虚拟节点及 `pre-push` stdin 引用的边界验证；
-  - 同包同目录 / 同包跨目录 / 跨包同名权重拆分验证。
-- [ ] 在 TrapMap CI 全量测试后挂载 Shadow Mode：
-  - 不拦截任何构建，仅对比「CI 真实失败测试集」与「15s~30s 预算下裁剪集 `run`」；
-  - 记录 `stats.jsonl` / CI 报告中的漏检文件与漏检原因。
-- [ ] 使用 TrapMap 历史提交（含真实失败修复提交）做离线回测。
-
-### 准出标准
-
-- 在 15s~30s 预算下，历史回测与 CI 连续对账的 **Shadow Recall 稳定在预期水位（如 `>= 95%`）**；
-- 所有主要漏检模式均有明确归因（动态加载、配置未覆盖、或预算过紧）并进入阶段二/三修复清单。
+- **阶段一：内核补漏 + Shadow Mode 对账** — 完成 Barrel 符号传播、删除文件虚拟节点、`pre-push` stdin 引用与 Shadow Recall 离线回测体系（TrapMap 28.0 万行 Monorepo）。
+- **阶段二：Vitest 插件化封装** — `ctx.projects` 自动读取 `resolve.alias` 与 `tsconfig` `paths`、`BaseSequencer` 跨项目全局预算裁剪与 Fail-Fast 排序、`BudgetReporter` 内存直采耗时；零硬编码接入 26 个 `test.projects`。
+- **阶段三：性能压榨、P0 修复与 7 路召回升级（`feat/rust-napi`）** —
+  - 选测耗时压至 `< 30ms`（纯 TS 增量优化后 20~27ms；Rust NAPI-RS 内核 `gix` + `oxc_parser` + `rayon` 进一步消除子进程开销）；
+  - 修复 BFS 符号格（Symbol-Lattice）多源剪枝、`importDurations` 运行时边隔离、单文件墙钟上界与 `perProjectMin` 配额漏洞；
+  - 合入路径字面量弱边（非全局漏报 `~27% → ~14%`）、限流 Git Co-change（`~14% → ~6%~7%`）与 Noisy-OR 融合；
+  - 完成全仓更名 `fast-test-prune` 与多平台 GitHub Actions CI/Release 流水线（`archive/ts-v0.1` 保留纯 TS 基线）。
 
 ---
 
-## 阶段二：去硬编码 + Vitest 插件化封装（3~5 天）
+## 后续演进规划（Post-Rust CI / v0.2+）
 
-### 目标
+### 1. AI Agent 原生工作流（`--json` + `SKILL.md`）
 
-在 `fast-test-prune` 仓库完成插件主体开发，消除所有 TrapMap 硬编码。
+- **结构化输出（`--json`）**：提供 `fast-test-prune --json`（及 `FAST_TEST_PRUNE_JSON=1`），输出稳定 Schema（`selected`、`pruned`、`estimatedWallMs`、`selectionDurationMs`、`firstFailure`、`timeToFirstFailureMs`），供 AI Agent 改码循环直接消费。
+- **Agent 集成模板（`SKILL.md` / `AGENTS.md`）**：内置标准 `SKILL.md` 片段，指导 Agent 改码后优先跑裁剪快检、修复首个失败用例、再交由 `pre-push` 校验。
 
-### 关键动作
+### 2. 跨 Runner 与高耗时场景扩圈
 
-- [ ] 将阶段一验证通过的 `Core` 迁移为独立纯 TS 模块，建立完整单测与回测套件。
-- [ ] 使用 `oxc-parser` / `es-module-lexer` 替换正则 AST 掩码解析。
-- [ ] 实现 Vitest Adapter：
-  - 从 `ctx.projects` 自动读取各子项目 `root`、`resolve.alias` 与 `tsconfig` `paths`；
-  - 实现 `BaseSequencer.sort()` 跨所有 `test.projects` 全局预算裁剪与按 `density` 降序 Fail-Fast 排序；
-  - 实现 `Reporter` 内存直采真实耗时写回 `durations.json`。
-- [ ] 双仓集成验证：
-  - **TrapMap**（26 个 `test.projects`，含 `node` 与 `jsdom` 环境）；
-  - **Kimi Office**（不同目录组织与依赖风格）。
+- **Playwright / E2E 裁剪**：基于路径字面量弱边（路由、页面组件、API 路径）与限流 Git Co-change 裁剪 `.spec.ts`，解决 E2E 动辄数分钟的痛点。
+- **通用 Runner 适配协议（`--list` / `--exec`）**：
+  - `fast-test-prune --list [--format json|lines|space]`：只输出裁剪且按风险密度排好序的文件列表；
+  - `fast-test-prune --exec "<runner_cmd>"`：将筛选出的文件列表传给 Jest、`node --test`、`playwright test` 等任意外部 runner 执行。
 
-### 准出标准
+### 3. 零配置接入与可观测闭环（`init` & `report`）
 
-- TrapMap 与 Kimi Office 均可在根 `vitest.config.ts` 中通过**一行插件配置**跑通；
-- 仓库内零项目路径硬编码、零手写别名映射。
+- **`npx fast-test-prune init` 一键脚手架**：自动探测 `vitest.config.*`、包管理器、Git Hooks（Husky / Lefthook / `.git/hooks`）与 `.gitignore`，一键写入配置与 `pre-push`。
+- **`fast-test-prune report` 省时与漏检账本**：读取 `.fast-test-prune/stats.jsonl`，输出累计节省时长、Shadow Recall 趋势与高频漏检定位，辅助补充声明式 `rules` 或测试内注解。
 
----
+### 4. 体验与去中心化召回增强（借鉴 `flaker` / `tiacore` / `sovra`）
 
-## 阶段三：运行时补边与可解释性打磨（2~3 天）
+- **上次失败自动 Pin（Last-Failure Pinning）**：持久化上一次本地运行 `failed` 的测试文件，下次运行时自动置为 `mandatory` 优先执行，直到通过后自动摘除 Pin，保证连续修 Bug 循环不断链。
+- **测试文件内自声明注解**：支持在测试文件顶部声明 `// @prune-watch docs/** AGENTS.md`，在单遍 AST/文件头扫描时提取 glob 表达式缓存到 `graph`，彻底消除中心化规则表的手工维护成本，天然覆盖扫盘守卫与资产测试。
 
-### 目标
+### 5. 内核精细化（借鉴 `sovra` / `flaker`）
 
-补齐静态分析盲区，并把选测性能与可解释性打磨到生产可用水平。
+- **`oxc_resolver` + `npm:<pkg>` 精确 lockfile diff**：当 `pnpm-lock.yaml` 仅升级单个第三方包时，只重跑实际 `import` 该包的测试，替代 lockfile 一刀切全量回退。
+- **可选 `ignoreTypeImports` 开关**：允许排除纯 `import type` 依赖边，进一步降低纯类型重构导致的误触发。
+- **EMA 失败率先验（Flaky / 回归感知）**：在 `durations.json` 中顺手记录测试的近期失败率，提升真实回归测试的 Fail-Fast 优先级，同时避免已知 Flaky 测试在紧预算下挤占正常测试配额。
 
-### 关键动作
+### 6. 暂缓项（Deferred）
 
-- [ ] 利用 `Reporter` 采集的 `importDurations` 将运行时真实加载边合入 `graph.json` 缓存（覆盖动态 `import()` 与 `vi.importActual`）。
-- [ ] 实现增量 `graph.json` 缓存（按文件 hash/mtime 增量更新）。
-- [ ] 完善交互开关与诊断体验：
-  - `VITEST_BUDGET=15s`（支持 `s`/`ms` 单位解析）；
-  - `VITEST_BUDGET_SHADOW=1`（CI 影子对账模式）；
-  - `--explain`（输出任意测试文件被选/被裁的完整溯源链与耗时/得分明细）。
-
-### 准出标准
-
-- 热缓存状态下，选测本身耗时 **`< 30ms`**；
-- 任意测试文件被选中或被裁剪，均可通过一行命令查看完整原因链。
-
----
-
-## 阶段四：带实测基准开源发布（1~2 天）
-
-### 目标
-
-整理真实多仓基准数据，完成 `0.1.0` 发布。
-
-### 关键动作
-
-- [ ] 汇总 TrapMap 与 Kimi Office 的真实观测数据：
-  - Shadow Recall（15s / 20s / 30s 档位）；
-  - P50 / P90 墙钟耗时对比（全量 vs 预算裁剪）；
-  - Time-to-First-Failure 对比（默认顺序 vs 风险密度 Fail-Fast 排序）。
-- [ ] 完善 `README.md` 基准表、快速上手与配置文档。
-- [ ] 发布 `fast-test-prune@0.1.0`。
-
-### 准出标准
-
-- 双仓基准数据真实可复现；
-- `0.1.0` 包构建、类型声明与基础文档齐全。
+- **第二外部仓库实测矩阵与 Vitest 全版本兼容矩阵**：待上述 1~5 项稳固后，再推进多仓实测基准表与 Vitest 3.x/4.x/5.x 全版本兼容矩阵及 `0.1.0` 正式发包。

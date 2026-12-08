@@ -16,7 +16,7 @@
 Git diff（worktree / staged / base...head / pre-push refs）
                     │
                     ▼
-   ┌─ 多路召回（changed file 驱动的 6 路信号）─────────────┐
+   ┌─ 多路召回（changed file 驱动的 7 路信号）─────────────┐
    │ ① changed-test      改动测试文件自召回（mandatory）    │
    │ ② name-mapping      src/foo/bar.ts ↔ bar.test.ts      │
    │ ③ dependency        反向依赖图遍历（符号随桶传播）      │
@@ -104,6 +104,18 @@ npx fast-test-prune --explain
 - `VITEST_BUDGET_SKIP=1`：完全跳过插件（透传 sequencer）。
 - `VITEST_BUDGET_EXPLAIN=1`：运行后打印漏斗解释轨迹。
 - `VITEST_BUDGET_NO_NATIVE=1`：强制 TS 兜底实现（调试/对拍）。
+
+---
+
+## 为什么不是 `vitest --changed` / Nx / `sovra` / Launchable？
+
+| 方案                             | 怎么做的                           | 核心短板                                                                           | `fast-test-prune` 的差异化                                               |
+| -------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **`vitest --changed` / `sovra`** | 纯静态 `import` 图反查受影响测试   | 无时间预算与排序（改公共 Barrel 仍全量爆炸）；对扫盘测试、动态加载等静态盲区易漏检 | **AST 符号格去噪 + 7 路信号冗余 + 风险密度 Fail-Fast + 柔性预算截断**    |
+| **Turborepo / Nx `affected`**    | 按包或文件图决定跑哪些 Package     | 粒度偏粗（单包变动即触发该包全量）；无运行时耗时感知                               | 精确裁剪到具体高风险测试文件，跨所有 `test.projects` 统一控时            |
+| **Launchable / `flaker`**        | 云端 ML 预测排序或偏重历史概率统计 | 云端 SaaS 代码元信息外传、不可解释（黑盒）；或冷启动依赖长期历史积累               | **纯本地离线毫秒级**、零历史冷启动高召回、**`--explain` 完整可解释溯源** |
+
+简言之：**底层保留确定性的 AST 符号格因果图（可解释），上层用搜推多路召回漏斗解决“爆炸、盲区与预算排序”问题。**
 
 ---
 
