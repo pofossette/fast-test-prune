@@ -12,6 +12,8 @@
  * - In Shadow Mode (`VITEST_BUDGET_SHADOW=1`), reconciles the actual failed
  *   test files against the budgeted `run` set and reports the Shadow Recall.
  * - Appends one decision record per run to `.fast-test-prune/stats.jsonl`.
+ * - With `FAST_TEST_PRUNE_JSON=1`, also prints the machine-readable JSON plan
+ *   (`JsonPlanOutput`) including `firstFailure` / `timeToFirstFailureMs`.
  */
 
 import { join } from 'node:path';
@@ -19,8 +21,13 @@ import type { Reporter, TestModule, Vitest } from 'vitest/node';
 
 import { isTestFile } from '../core/diff.js';
 import { staticReachableFrom } from '../core/graph.js';
+import { formatJsonPlan } from '../core/json-output.js';
 import { appendStats, reconcileShadow, type StatsRecord } from '../core/state.js';
 import { type BudgetSession, getSession, type PlannedSession } from './session.js';
+
+function truthy(value: string | undefined): boolean {
+  return value === '1' || value === 'true';
+}
 
 interface ImportDurationLike {
   selfTime?: number;
@@ -37,6 +44,7 @@ export class BudgetReporter implements Reporter {
   private readonly failedFiles = new Set<string>();
   private runStartMs: number | null = null;
   private firstFailureMs: number | null = null;
+  private firstFailureFile: string | null = null;
 
   onInit(ctx: Vitest): void {
     this.ctx = ctx;
@@ -92,6 +100,7 @@ export class BudgetReporter implements Reporter {
 
     if (!testModule.ok() && this.firstFailureMs === null) {
       this.firstFailureMs = performance.now();
+      this.firstFailureFile = rel;
     }
   }
 
@@ -141,6 +150,23 @@ export class BudgetReporter implements Reporter {
     // 3. Stats record (+ shadow reconciliation when applicable).
     const record = this.buildStatsRecord(planned, addedEdges);
     appendStats(join(planned.repoRoot, planned.stateDir, 'stats.jsonl'), record);
+
+    if (truthy(process.env.FAST_TEST_PRUNE_JSON)) {
+      const timeToFirstFailureMs = record.timeToFirstFailureMs;
+      console.log(
+        JSON.stringify(
+          formatJsonPlan({
+            selection: planned.selection,
+            plan: planned.plan,
+            selectionDurationMs: planned.selectionDurationMs,
+            ...(this.firstFailureFile !== null ? { firstFailure: this.firstFailureFile } : {}),
+            ...(timeToFirstFailureMs !== null ? { timeToFirstFailureMs } : {}),
+          }),
+          null,
+          2,
+        ),
+      );
+    }
 
     if (planned.mode === 'shadow' && record.shadowRecall !== undefined) {
       this.printShadowSummary(record);

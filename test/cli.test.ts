@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { parseCliArgs, runCli } from '../src/cli.js';
+import type { JsonPlanOutput } from '../src/core/types.js';
 
 describe('parseCliArgs', () => {
   it('parses flags and separate/inline values', () => {
@@ -18,6 +19,7 @@ describe('parseCliArgs', () => {
       parseCliArgs(['--explain', '--budget', '15s', '--base=origin/main', '--staged']),
     ).toEqual({
       explain: true,
+      json: false,
       budget: '15s',
       base: 'origin/main',
       head: undefined,
@@ -73,6 +75,11 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['--fusion', 'noisy-or']).fusion).toEqual({ mode: 'noisy-or' });
   });
 
+  it('parses the --json flag', () => {
+    expect(parseCliArgs(['--json']).json).toBe(true);
+    expect(parseCliArgs([]).json).toBe(false);
+  });
+
   it('rejects invalid tuning values', () => {
     expect(() => parseCliArgs(['--disable-channel', 'bogus'])).toThrowError(/unknown channel/);
     expect(() => parseCliArgs(['--weight', 'bogus=1'])).toThrowError(/unknown weight/);
@@ -91,7 +98,12 @@ describe('parseCliArgs', () => {
 describe('runCli', () => {
   let repo: string;
   const savedEnv: Record<string, string | undefined> = {};
-  const ENV_KEYS = ['VITEST_BUDGET', 'VITEST_BUDGET_BASE', 'VITEST_BUDGET_HEAD'] as const;
+  const ENV_KEYS = [
+    'VITEST_BUDGET',
+    'VITEST_BUDGET_BASE',
+    'VITEST_BUDGET_HEAD',
+    'FAST_TEST_PRUNE_JSON',
+  ] as const;
 
   const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
 
@@ -186,6 +198,62 @@ describe('runCli', () => {
   it('never writes to the state directory (read-only)', async () => {
     const { existsSync } = await import('node:fs');
     run(['--explain']);
+    expect(existsSync(join(repo, '.fast-test-prune'))).toBe(false);
+  });
+
+  it('--json prints a valid machine-readable plan', () => {
+    const { code, output } = run(['--json', '--budget', '15s', '--disable-channel', 'coChange']);
+    expect(code).toBe(0);
+    const plan = JSON.parse(output) as JsonPlanOutput;
+    expect(plan.version).toBe(1);
+    expect(plan.global).toBe(false);
+    expect(plan.globalReasons).toEqual([]);
+    expect(typeof plan.selectionDurationMs).toBe('number');
+    expect(typeof plan.estimatedWallMs).toBe('number');
+    expect(plan.selected).toHaveLength(1);
+    expect(plan.selected[0]).toMatchObject({
+      file: 'test/foo.test.ts',
+      mandatory: false,
+    });
+    expect(typeof plan.selected[0]!.score).toBe('number');
+    expect(typeof plan.selected[0]!.estimatedMs).toBe('number');
+    expect(plan.selected[0]!.reasons.length).toBeGreaterThan(0);
+    expect(Array.isArray(plan.pruned)).toBe(true);
+    expect(Array.isArray(plan.hints)).toBe(true);
+    // No text output alongside the JSON payload.
+    expect(output).not.toContain('[fast-test-prune]');
+  });
+
+  it('--json supersedes --explain (JSON output only)', () => {
+    const { code, output } = run(['--json', '--explain']);
+    expect(code).toBe(0);
+    expect(output).not.toContain('[fast-test-prune:explain]');
+    expect(() => JSON.parse(output)).not.toThrow();
+  });
+
+  it('--json still emits valid JSON on the global fallback (exit 0)', () => {
+    write('package.json', '{"name":"x"}\n');
+    const { code, output } = run(['--json']);
+    expect(code).toBe(0);
+    const plan = JSON.parse(output) as JsonPlanOutput;
+    expect(plan.global).toBe(true);
+    expect(plan.globalReasons.join(' ')).toContain('package.json');
+    expect(plan.selected).toEqual([]);
+    expect(plan.pruned).toEqual([]);
+  });
+
+  it('FAST_TEST_PRUNE_JSON=1 enables JSON output without the flag', () => {
+    process.env.FAST_TEST_PRUNE_JSON = '1';
+    const { code, output } = run(['--budget', '15s', '--disable-channel', 'coChange']);
+    expect(code).toBe(0);
+    const plan = JSON.parse(output) as JsonPlanOutput;
+    expect(plan.version).toBe(1);
+    expect(plan.selected.map((t) => t.file)).toContain('test/foo.test.ts');
+  });
+
+  it('--json never writes to the state directory (read-only)', async () => {
+    const { existsSync } = await import('node:fs');
+    run(['--json']);
     expect(existsSync(join(repo, '.fast-test-prune'))).toBe(false);
   });
 });

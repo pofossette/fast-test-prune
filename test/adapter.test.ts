@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BudgetReporter } from '../src/adapter/reporter.js';
 import {
@@ -13,6 +13,7 @@ import {
 } from '../src/adapter/resolver.js';
 import { BudgetSequencer } from '../src/adapter/sequencer.js';
 import { setActiveOptions } from '../src/adapter/session.js';
+import type { JsonPlanOutput } from '../src/core/types.js';
 import {
   createSpecDouble,
   createTestModuleDouble,
@@ -197,6 +198,7 @@ describe('BudgetSequencer + BudgetReporter', () => {
     'VITEST_BUDGET_EXPLAIN',
     'VITEST_BUDGET_BASE',
     'VITEST_BUDGET_HEAD',
+    'FAST_TEST_PRUNE_JSON',
   ] as const;
   const savedEnv: Record<string, string | undefined> = {};
 
@@ -431,5 +433,72 @@ describe('BudgetSequencer + BudgetReporter', () => {
     expect(record.mode).toBe('budget');
     expect(record.selectedCount).toBeGreaterThanOrEqual(1);
     expect(record.changedCount).toBe(1);
+  });
+
+  it('prints the JSON plan with firstFailure when FAST_TEST_PRUNE_JSON=1', () => {
+    process.env.VITEST_BUDGET = '5s';
+    process.env.FAST_TEST_PRUNE_JSON = '1';
+    const ctx = fakeCtx();
+    const reporter = new BudgetReporter();
+    reporter.onInit(ctx);
+
+    const fooModule = createTestModuleDouble({
+      moduleId: join(repo, 'test/foo.test.ts'),
+      durationMs: 321,
+      ok: false,
+    });
+    const barModule = createTestModuleDouble({
+      moduleId: join(repo, 'test/bar.test.ts'),
+      durationMs: 654,
+    });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    reporter.onTestRunStart();
+    reporter.onTestModuleStart(fooModule);
+    reporter.onTestModuleEnd(fooModule);
+    reporter.onTestModuleStart(barModule);
+    reporter.onTestModuleEnd(barModule);
+    reporter.onTestRunEnd([fooModule, barModule]);
+    // Read the calls before mockRestore (restore resets the mock state).
+    const jsonLines = logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.startsWith('{'));
+    logSpy.mockRestore();
+    expect(jsonLines).toHaveLength(1);
+    const plan = JSON.parse(jsonLines[0]!) as JsonPlanOutput;
+    expect(plan.version).toBe(1);
+    expect(plan.global).toBe(false);
+    expect(plan.selected.map((t) => t.file)).toContain('test/foo.test.ts');
+    expect(plan.firstFailure).toBe('test/foo.test.ts');
+    expect(typeof plan.timeToFirstFailureMs).toBe('number');
+    expect(plan.timeToFirstFailureMs!).toBeGreaterThanOrEqual(0);
+    expect(typeof plan.selectionDurationMs).toBe('number');
+
+    // stats.jsonl still written (JSON mode does not change behavior).
+    const record = JSON.parse(
+      readFileSync(join(repo, '.fast-test-prune', 'stats.jsonl'), 'utf8').trim(),
+    ) as { mode: string };
+    expect(record.mode).toBe('budget');
+  });
+
+  it('prints no JSON plan when FAST_TEST_PRUNE_JSON is unset', () => {
+    process.env.VITEST_BUDGET = '5s';
+    const ctx = fakeCtx();
+    const reporter = new BudgetReporter();
+    reporter.onInit(ctx);
+    const mod = createTestModuleDouble({
+      moduleId: join(repo, 'test/foo.test.ts'),
+      durationMs: 100,
+    });
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    reporter.onTestRunStart();
+    reporter.onTestModuleStart(mod);
+    reporter.onTestModuleEnd(mod);
+    reporter.onTestRunEnd([mod]);
+    const jsonLines = logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.startsWith('{'));
+    logSpy.mockRestore();
+    expect(jsonLines).toEqual([]);
   });
 });

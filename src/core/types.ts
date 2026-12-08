@@ -194,6 +194,57 @@ export interface PruningConstraints {
   perProjectMin?: number;
 }
 
+// ── Machine-readable plan output (--json / FAST_TEST_PRUNE_JSON) ──────
+
+/** One entry of the `selected` list in {@link JsonPlanOutput}. */
+export interface JsonSelectedTest {
+  /** Repo-relative test file path. */
+  file: string;
+  /** Fused recall score. */
+  score: number;
+  /** Estimated wall duration of the file in ms (0 when unknown). */
+  estimatedMs: number;
+  /** Mandatory tests run regardless of the remaining budget. */
+  mandatory: boolean;
+  /** Human-readable recall reasons (see `formatReason`). */
+  reasons: string[];
+}
+
+/** One entry of the `pruned` list in {@link JsonPlanOutput}. */
+export interface JsonPrunedTest {
+  /** Repo-relative test file path. */
+  file: string;
+  /** Fused recall score. */
+  score: number;
+  /** Estimated wall duration of the file in ms. */
+  estimatedMs: number;
+  /** Human-readable recall reasons (see `formatReason`). */
+  reasons: string[];
+}
+
+/**
+ * Stable JSON schema emitted by the CLI (`--json` / FAST_TEST_PRUNE_JSON=1)
+ * and the Vitest reporter (FAST_TEST_PRUNE_JSON=1). `version` bumps on any
+ * breaking schema change.
+ */
+export interface JsonPlanOutput {
+  version: 1;
+  /** True when a build-critical change demands the full suite. */
+  global: boolean;
+  globalReasons: string[];
+  /** Milliseconds spent computing the selection plan. */
+  selectionDurationMs: number;
+  /** Estimated wall-clock duration of the selected set (0 when unknown). */
+  estimatedWallMs: number;
+  selected: JsonSelectedTest[];
+  pruned: JsonPrunedTest[];
+  hints: string[];
+  /** First failing test file (reporter mode only). */
+  firstFailure?: string | undefined;
+  /** Milliseconds from run start to the first failure (reporter mode only). */
+  timeToFirstFailureMs?: number | undefined;
+}
+
 // ── Budget parsing ────────────────────────────────────────────────────
 
 /**

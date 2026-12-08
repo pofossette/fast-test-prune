@@ -71,6 +71,11 @@ export {
   updateGraphCache,
 } from './core/graph.js';
 export {
+  formatJsonPlan,
+  type JsonPlanInput,
+  renderJsonPlan,
+} from './core/json-output.js';
+export {
   extractExportedSymbols,
   extractTouchedBySpans,
   extractTouchedExportedSymbols,
@@ -108,6 +113,9 @@ export {
   type EdgeKind,
   formatReason,
   type ImportGraph,
+  type JsonPlanOutput,
+  type JsonPrunedTest,
+  type JsonSelectedTest,
   type PruningConstraints,
   parseBudgetMs,
   type RankedTest,

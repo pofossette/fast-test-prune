@@ -5,6 +5,7 @@
  * Vitest's CLI parser (which rejects unknown flags like `--explain`).
  *
  *   fast-test-prune --explain [--budget 15s] [--base <ref>] [--head <ref>] [--staged]
+ *   fast-test-prune --json    (or FAST_TEST_PRUNE_JSON=1) — machine-readable plan
  *
  * Read-only: the CLI never writes to the state directory. Exit codes:
  * 0 = plan computed (including fail-open fallbacks), 2 = usage error.
@@ -24,6 +25,7 @@ import {
 } from './core/diff.js';
 import { formatExplainTrace } from './core/explain.js';
 import { cachedExportsOf, loadGraphCache, updateGraphCache } from './core/graph.js';
+import { renderJsonPlan } from './core/json-output.js';
 import { planWithinBudget, selectImpactedTests } from './core/selection.js';
 import { durationForMs, loadDurations } from './core/state.js';
 import type {
@@ -40,6 +42,7 @@ const DEFAULT_STATE_DIR = '.fast-test-prune';
 
 export interface CliOptions {
   explain: boolean;
+  json: boolean;
   budget: string | undefined;
   base: string | undefined;
   head: string | undefined;
@@ -61,6 +64,8 @@ and prints the explain trace. Read-only: writes nothing.
 
 Options:
   --explain          Print the full recall/scoring/budget trace
+  --json             Print the machine-readable JSON plan instead of text
+                     (env FAST_TEST_PRUNE_JSON=1; supersedes --explain)
   --budget <budget>  Wall-clock budget: '15s', '15000ms' (env VITEST_BUDGET; default ${DEFAULT_BUDGET})
   --base <ref>       Diff base ref (env VITEST_BUDGET_BASE; default: worktree diff vs HEAD)
   --head <ref>       Diff head ref (env VITEST_BUDGET_HEAD; default 'HEAD')
@@ -116,6 +121,7 @@ function parseNumber(flag: string, raw: string): number {
 export function parseCliArgs(argv: readonly string[]): CliOptions {
   const options: CliOptions = {
     explain: false,
+    json: false,
     budget: undefined,
     base: undefined,
     head: undefined,
@@ -147,6 +153,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     switch (flag) {
       case '--explain':
         options.explain = true;
+        break;
+      case '--json':
+        options.json = true;
         break;
       case '--budget':
         options.budget = readValue(flag, inline, next);
@@ -240,6 +249,10 @@ function fileBytes(repoRoot: string, file: string): number {
   }
 }
 
+function truthy(value: string | undefined): boolean {
+  return value === '1' || value === 'true';
+}
+
 /**
  * Run the CLI. Returns the process exit code; output goes to `log`.
  */
@@ -259,6 +272,10 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     log(USAGE);
     return 0;
   }
+
+  // Machine-readable output supersedes --explain and the summary line.
+  const jsonEnabled = options.json || truthy(process.env.FAST_TEST_PRUNE_JSON);
+  const startedAt = performance.now();
 
   const budgetRaw = options.budget ?? process.env.VITEST_BUDGET ?? DEFAULT_BUDGET;
   const budgetMs = parseBudgetMs(budgetRaw);
@@ -284,16 +301,21 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
   const diff = getChangedFilesWithPatch(repoRoot, diffOptions);
 
   if (tracked === null || diff === null) {
+    const selection = {
+      global: true,
+      globalReasons: ['git diff unavailable'],
+      tests: [],
+      changedFiles: [],
+      unmatchedFiles: [],
+      hints: [],
+    };
+    if (jsonEnabled) {
+      log(renderJsonPlan({ selection, plan: null, selectionDurationMs: elapsedMs(startedAt) }));
+      return 0;
+    }
     for (const line of formatExplainTrace({
       mode: 'budget',
-      selection: {
-        global: true,
-        globalReasons: ['git diff unavailable'],
-        tests: [],
-        changedFiles: [],
-        unmatchedFiles: [],
-        hints: [],
-      },
+      selection,
       plan: null,
       budgetMs,
     })) {
@@ -360,6 +382,10 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
         },
       );
 
+  if (jsonEnabled) {
+    log(renderJsonPlan({ selection, plan, selectionDurationMs: elapsedMs(startedAt) }));
+    return 0;
+  }
   if (!options.explain) {
     log(
       `[fast-test-prune] selected=${plan?.run.length ?? selection.tests.length} ` +
@@ -372,6 +398,10 @@ export function runCli(argv: readonly string[], cwd: string, log: (line: string)
     log(line);
   }
   return 0;
+}
+
+function elapsedMs(startedAt: number): number {
+  return Math.round(performance.now() - startedAt);
 }
 
 const invokedAsScript = (() => {
