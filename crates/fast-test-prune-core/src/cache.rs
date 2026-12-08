@@ -164,11 +164,12 @@ pub fn update_graph_cache(
         .iter()
         .filter(|file| is_parseable(file))
         .collect();
-    let parse_set: std::collections::HashSet<&str> =
-        files.iter().map(|f| f.as_str()).collect();
+    let parse_set: std::collections::HashSet<&str> = files.iter().map(|f| f.as_str()).collect();
     // Entries for files that left the parse set are dropped — this cache is
     // parse-only, so nothing else (e.g. runtime edges) can be lost.
-    cache.files.retain(|file, _| parse_set.contains(file.as_str()));
+    cache
+        .files
+        .retain(|file, _| parse_set.contains(file.as_str()));
 
     // Parallel stat: reading every source file on a warm cache dominates
     // selection time on large repos.
@@ -194,7 +195,10 @@ pub fn update_graph_cache(
     }
 
     // Parallel read + parse of the dirty files.
-    let parsed: Vec<(&String, Option<(u64, u64, Vec<CachedEdge>, Vec<String>, Vec<String>)>)> = dirty
+    let parsed: Vec<(
+        &String,
+        Option<(u64, u64, Vec<CachedEdge>, Vec<String>, Vec<String>)>,
+    )> = dirty
         .par_iter()
         .map(|file| {
             let result = (|| {
@@ -307,12 +311,17 @@ mod tests {
     #[test]
     fn caches_parse_results_and_reparses_on_change() {
         let repo = temp_repo();
-        write(&repo, "src/a.ts", "import { x } from './leaf';\nexport const a = x;");
+        write(
+            &repo,
+            "src/a.ts",
+            "import { x } from './leaf';\nexport const a = x;",
+        );
         write(&repo, "src/leaf.ts", "export const x = 1;");
         let cache_path = repo.join(".fast-test-prune/graph.bin");
         let files = vec!["src/a.ts".to_string(), "src/leaf.ts".to_string()];
 
-        let first = update_graph_cache(repo.to_str().unwrap(), &files, cache_path.to_str().unwrap());
+        let first =
+            update_graph_cache(repo.to_str().unwrap(), &files, cache_path.to_str().unwrap());
         assert_eq!(first.total_files, 2);
         assert_eq!(first.reparsed_files, 2);
         assert!(first.cache_saved);
@@ -357,5 +366,3 @@ mod tests {
         fs::remove_dir_all(&repo).ok();
     }
 }
-
-

@@ -33,6 +33,18 @@ impl DiffSets {
     /// Tree-to-tree change (range diffs): renames arrive as Rewrite.
     fn record_tree_change(&mut self, change: &gix::object::tree::diff::Change<'_, '_, '_>) {
         use gix::object::tree::diff::Change;
+        // gix's tree diff also reports the changed *directories* (tree-mode
+        // entries) alongside the blobs inside them; `git diff --name-only`
+        // only lists files, so skip tree entries for CLI parity.
+        let entry_mode = match change {
+            Change::Addition { entry_mode, .. }
+            | Change::Deletion { entry_mode, .. }
+            | Change::Modification { entry_mode, .. }
+            | Change::Rewrite { entry_mode, .. } => entry_mode,
+        };
+        if entry_mode.is_tree() {
+            return;
+        }
         match change {
             Change::Addition { location, .. } | Change::Modification { location, .. } => {
                 self.add_changed(location);
@@ -177,9 +189,9 @@ pub fn get_changed_files(
 
 // ── Capped git co-change ──────────────────────────────────────────────
 
-use std::collections::HashMap;
-use serde::Deserialize;
 use crate::types::CoChangeTarget;
+use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -230,7 +242,9 @@ pub fn compute_co_change(repo_root: &str, options: &CoChangeOptions) -> Option<C
 
     for info in repo.rev_walk([head]).all().ok()?.take(max_commits) {
         let Ok(info) = info else { continue };
-        let Ok(commit) = repo.find_commit(info.id) else { continue };
+        let Ok(commit) = repo.find_commit(info.id) else {
+            continue;
+        };
         // Skip merge commits (parity with `git log --no-merges`).
         let mut parents = commit.parent_ids();
         let first_parent = parents.next();
@@ -250,7 +264,9 @@ pub fn compute_co_change(repo_root: &str, options: &CoChangeOptions) -> Option<C
             Some(parent) => repo.find_commit(parent).and_then(|c| c.tree()).ok(),
             None => Some(repo.empty_tree()),
         };
-        let Some(parent_tree) = parent_tree else { continue };
+        let Some(parent_tree) = parent_tree else {
+            continue;
+        };
         let recorded = parent_tree.changes().and_then(|mut changes| {
             changes.for_each_to_obtain_tree(&tree, |change| {
                 let mut sets = DiffSets::default();

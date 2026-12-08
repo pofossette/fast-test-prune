@@ -118,8 +118,13 @@ fn range_diff_uses_merge_base_and_tracks_renames() {
     git(&f.repo, &["add", "-A"]);
     git(&f.repo, &["commit", "-q", "-m", "second"]);
 
-    let diff = get_changed_files(f.repo.to_str().unwrap(), false, Some(&f.base_sha), Some("HEAD"))
-        .expect("range diff must succeed");
+    let diff = get_changed_files(
+        f.repo.to_str().unwrap(),
+        false,
+        Some(&f.base_sha),
+        Some("HEAD"),
+    )
+    .expect("range diff must succeed");
     assert_eq!(diff.changed, vec!["a.ts", "c2.ts"]);
     assert_eq!(diff.deleted, vec!["b.ts", "c.ts"]);
 
@@ -128,8 +133,70 @@ fn range_diff_uses_merge_base_and_tracks_renames() {
 }
 
 #[test]
+fn range_diff_skips_tree_entries_in_subdirectories() {
+    if !git_available() {
+        return;
+    }
+    let repo = std::env::temp_dir().join(format!(
+        "fast-test-prune-core-diff-subdir-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let g = |args: &[&str]| git(&repo, args);
+    g(&["init", "-q"]);
+    g(&["config", "user.email", "test@example.com"]);
+    g(&["config", "user.name", "test"]);
+    g(&["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("src/a.ts"), "export const a = 1;\n").unwrap();
+    fs::write(repo.join("src/b.ts"), "export const b = 2;\n").unwrap();
+    fs::write(repo.join("src/c.ts"), "export const c = 3;\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-q", "-m", "initial"]);
+    let base_sha = g(&["rev-parse", "HEAD"]);
+    fs::write(repo.join("src/a.ts"), "export const a = 10;\n").unwrap();
+    g(&["mv", "src/c.ts", "src/c2.ts"]);
+    fs::remove_file(repo.join("src/b.ts")).unwrap();
+    fs::write(repo.join("src/new.ts"), "export const n = 1;\n").unwrap();
+    g(&["add", "-A"]);
+    g(&["commit", "-q", "-m", "second"]);
+
+    let diff = get_changed_files(repo.to_str().unwrap(), false, Some(&base_sha), Some("HEAD"))
+        .expect("range diff must succeed");
+    // gix's tree diff reports the changed `src` directory itself; only files
+    // must surface, matching `git diff --name-only`.
+    assert_eq!(diff.changed, vec!["src/a.ts", "src/c2.ts", "src/new.ts"]);
+    assert_eq!(diff.deleted, vec!["src/b.ts", "src/c.ts"]);
+
+    // Co-change edges must equally ignore tree entries.
+    let co_change =
+        fast_test_prune_core::diff::compute_co_change(repo.to_str().unwrap(), &Default::default())
+            .expect("co-change must succeed");
+    assert!(
+        co_change.edges.keys().all(|source| source.contains('.')),
+        "directory sources leaked into co-change edges: {:?}",
+        co_change.edges.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        co_change
+            .edges
+            .values()
+            .flatten()
+            .all(|target| target.target.contains('.')),
+        "directory targets leaked into co-change edges"
+    );
+    fs::remove_dir_all(&repo).ok();
+}
+
+#[test]
 fn missing_repo_fails_open() {
-    let dir = std::env::temp_dir().join(format!("fast-test-prune-core-norepo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "fast-test-prune-core-norepo-{}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     assert!(get_changed_files(dir.to_str().unwrap(), false, None, None).is_none());
     fs::remove_dir_all(&dir).ok();

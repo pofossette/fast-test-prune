@@ -332,13 +332,19 @@ mod tests {
 
     #[test]
     fn extracts_reexports() {
-        let parsed = parse_module("export * from './a';\nexport { x as y } from './b';", "x.ts");
+        let parsed = parse_module(
+            "export * from './a';\nexport { x as y } from './b';",
+            "x.ts",
+        );
         assert_eq!(parsed.imports[0].kind, EdgeKind::ReexportAll);
         assert_eq!(parsed.imports[0].names, Names::Star);
         assert_eq!(parsed.imports[1].kind, EdgeKind::Reexport);
         assert_eq!(parsed.imports[1].names, Names::List(vec!["x".to_string()]));
         assert_eq!(
-            parsed.imports[1].reexports.as_ref().and_then(|r| r.get("x")),
+            parsed.imports[1]
+                .reexports
+                .as_ref()
+                .and_then(|r| r.get("x")),
             Some(&"y".to_string())
         );
     }

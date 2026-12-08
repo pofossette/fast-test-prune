@@ -224,7 +224,12 @@ fn arrival_delta(
 }
 
 /// Merge an arrival into the visited lattice state.
-fn record_visit(visited: &mut HashMap<String, VisitState>, file: &str, hops: u32, symbols: &ActiveSymbols) {
+fn record_visit(
+    visited: &mut HashMap<String, VisitState>,
+    file: &str,
+    hops: u32,
+    symbols: &ActiveSymbols,
+) {
     match visited.get_mut(file) {
         Some(state) => {
             state.min_hops = state.min_hops.min(hops);
@@ -330,7 +335,11 @@ pub fn collect_dependents(
         }
         // A shorter arrival re-expands its full symbol set (children may need
         // the hop improvement); otherwise only the unseen delta propagates.
-        let propagate = if shorter { symbols.clone() } else { delta.unwrap_or_else(|| symbols.clone()) };
+        let propagate = if shorter {
+            symbols.clone()
+        } else {
+            delta.unwrap_or_else(|| symbols.clone())
+        };
 
         let empty: Vec<ReverseEdge> = Vec::new();
         let raw_neighbors: &[ReverseEdge] = graph.reverse.get(&file).unwrap_or(&empty);
@@ -440,10 +449,7 @@ mod tests {
 
     fn graph(edges: Vec<(&str, Vec<ReverseEdge>)>) -> GraphInput {
         GraphInput {
-            reverse: edges
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect(),
+            reverse: edges.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             files: Vec::new(),
         }
     }
@@ -452,18 +458,22 @@ mod tests {
     fn propagates_touched_symbols_through_export_all_barrels() {
         let graph = graph(vec![(
             "src/leaf.ts",
-            vec![edge(
-                "src/barrel.ts",
-                Names::Star,
-                EdgeKind::ReexportAll,
-            )],
+            vec![edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll)],
         )]);
         let mut graph = graph;
         graph.reverse.insert(
             "src/barrel.ts".to_string(),
             vec![
-                edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
-                edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                edge(
+                    "test/foo.test.ts",
+                    Names::List(vec!["Foo".into()]),
+                    EdgeKind::Import,
+                ),
+                edge(
+                    "test/bar.test.ts",
+                    Names::List(vec!["Bar".into()]),
+                    EdgeKind::Import,
+                ),
             ],
         );
         let hits = collect_dependents(
@@ -485,25 +495,25 @@ mod tests {
         let graph = graph(vec![
             (
                 "src/leaf-a.ts",
-                vec![edge(
-                    "src/barrel.ts",
-                    Names::Star,
-                    EdgeKind::ReexportAll,
-                )],
+                vec![edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll)],
             ),
             (
                 "src/leaf-b.ts",
-                vec![edge(
-                    "src/barrel.ts",
-                    Names::Star,
-                    EdgeKind::ReexportAll,
-                )],
+                vec![edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll)],
             ),
             (
                 "src/barrel.ts",
                 vec![
-                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
-                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                    edge(
+                        "test/foo.test.ts",
+                        Names::List(vec!["Foo".into()]),
+                        EdgeKind::Import,
+                    ),
+                    edge(
+                        "test/bar.test.ts",
+                        Names::List(vec!["Bar".into()]),
+                        EdgeKind::Import,
+                    ),
                 ],
             ),
         ]);
@@ -529,25 +539,25 @@ mod tests {
         let graph = graph(vec![
             (
                 "src/leaf-a.ts",
-                vec![edge(
-                    "src/barrel.ts",
-                    Names::Star,
-                    EdgeKind::ReexportAll,
-                )],
+                vec![edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll)],
             ),
             (
                 "src/leaf-b.ts",
-                vec![edge(
-                    "src/barrel.ts",
-                    Names::Star,
-                    EdgeKind::ReexportAll,
-                )],
+                vec![edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll)],
             ),
             (
                 "src/barrel.ts",
                 vec![
-                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
-                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                    edge(
+                        "test/foo.test.ts",
+                        Names::List(vec!["Foo".into()]),
+                        EdgeKind::Import,
+                    ),
+                    edge(
+                        "test/bar.test.ts",
+                        Names::List(vec!["Bar".into()]),
+                        EdgeKind::Import,
+                    ),
                 ],
             ),
         ]);
@@ -571,11 +581,7 @@ mod tests {
             (
                 "src/leaf.ts",
                 vec![
-                    edge(
-                        "src/barrel.ts",
-                        Names::Star,
-                        EdgeKind::ReexportAll,
-                    ),
+                    edge("src/barrel.ts", Names::Star, EdgeKind::ReexportAll),
                     // A runtime-observed edge written back by the reporter:
                     // it must not make unrelated tests dependents.
                     edge("test/unrelated.test.ts", Names::Star, EdgeKind::Runtime),
@@ -584,8 +590,16 @@ mod tests {
             (
                 "src/barrel.ts",
                 vec![
-                    edge("test/foo.test.ts", Names::List(vec!["Foo".into()]), EdgeKind::Import),
-                    edge("test/bar.test.ts", Names::List(vec!["Bar".into()]), EdgeKind::Import),
+                    edge(
+                        "test/foo.test.ts",
+                        Names::List(vec!["Foo".into()]),
+                        EdgeKind::Import,
+                    ),
+                    edge(
+                        "test/bar.test.ts",
+                        Names::List(vec!["Bar".into()]),
+                        EdgeKind::Import,
+                    ),
                 ],
             ),
         ]);
@@ -609,15 +623,27 @@ mod tests {
         let graph = graph(vec![
             (
                 "src/leaf.ts",
-                vec![edge("src/util.ts", Names::List(vec!["leaf".into()]), EdgeKind::Import)],
+                vec![edge(
+                    "src/util.ts",
+                    Names::List(vec!["leaf".into()]),
+                    EdgeKind::Import,
+                )],
             ),
             (
                 "src/util.ts",
-                vec![edge("test/fixture.test.ts", Names::Star, EdgeKind::PathLiteral)],
+                vec![edge(
+                    "test/fixture.test.ts",
+                    Names::Star,
+                    EdgeKind::PathLiteral,
+                )],
             ),
             (
                 "test/fixture.test.ts",
-                vec![edge("test/chained.test.ts", Names::Star, EdgeKind::PathLiteral)],
+                vec![edge(
+                    "test/chained.test.ts",
+                    Names::Star,
+                    EdgeKind::PathLiteral,
+                )],
             ),
         ]);
         let hits = collect_dependents(
@@ -706,11 +732,19 @@ mod tests {
         let graph = graph(vec![
             (
                 "src/a.ts",
-                vec![edge("src/b.ts", Names::List(vec!["a".into()]), EdgeKind::Import)],
+                vec![edge(
+                    "src/b.ts",
+                    Names::List(vec!["a".into()]),
+                    EdgeKind::Import,
+                )],
             ),
             (
                 "src/b.ts",
-                vec![edge("src/c.ts", Names::List(vec!["b".into()]), EdgeKind::Import)],
+                vec![edge(
+                    "src/c.ts",
+                    Names::List(vec!["b".into()]),
+                    EdgeKind::Import,
+                )],
             ),
             (
                 "src/c.ts",

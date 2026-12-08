@@ -76,9 +76,7 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     let mandatory: Vec<RankedTest> = ranked.iter().filter(|t| is_protected(t)).cloned().collect();
     let dropped_by_score: Vec<RankedTest> = ranked
         .iter()
-        .filter(|t| {
-            !is_protected(t) && pruning.min_score.is_some_and(|min| t.score < min)
-        })
+        .filter(|t| !is_protected(t) && pruning.min_score.is_some_and(|min| t.score < min))
         .cloned()
         .collect();
     // Single-file wall-clock cap: one file cannot be split across workers, so
@@ -107,9 +105,7 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     let mut total: f64 = run.iter().map(|t| t.estimated_ms).sum();
     // maxTests is a hard cap on selected files; protected tests are exempt
     // (mandatory means never pruned) but count toward the cap.
-    let cap_reached = |run_len: usize| {
-        pruning.max_tests.is_some_and(|max| run_len >= max)
-    };
+    let cap_reached = |run_len: usize| pruning.max_tests.is_some_and(|max| run_len >= max);
 
     let mut index = 0usize;
     // Per-project reserves claim their slots before the global budget fills.
@@ -174,10 +170,7 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
     // time is startup overhead plus the worse of the slowest single file and
     // the summed durations divided across the workers.
     let estimated_wall_ms = input.workers.map(|workers| {
-        let max_file_ms = run
-            .iter()
-            .map(|t| t.estimated_ms)
-            .fold(0.0f64, f64::max);
+        let max_file_ms = run.iter().map(|t| t.estimated_ms).fold(0.0f64, f64::max);
         input.startup_ms.unwrap_or(0.0) + max_file_ms.max(total / workers.max(1.0))
     });
     BudgetPlan {
@@ -192,7 +185,9 @@ pub fn plan_within_budget(input: &PlanWithinBudgetInput) -> BudgetPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PlanWithinBudgetInput, PruningInput, RankingInput, Selection, SelectedTest};
+    use crate::types::{
+        PlanWithinBudgetInput, PruningInput, RankingInput, SelectedTest, Selection,
+    };
 
     fn test(file: &str, score: f64, mandatory: bool) -> SelectedTest {
         SelectedTest {
@@ -217,10 +212,10 @@ mod tests {
 
     fn estimates() -> std::collections::HashMap<String, f64> {
         std::collections::HashMap::from([
-            ("fast.test.ts".to_string(), 100.0), // density 0.8
+            ("fast.test.ts".to_string(), 100.0),  // density 0.8
             ("slow.test.ts".to_string(), 9000.0), // density 0.01
             ("must.test.ts".to_string(), 5000.0), // mandatory
-            ("mid.test.ts".to_string(), 300.0),  // density 0.2
+            ("mid.test.ts".to_string(), 300.0),   // density 0.2
         ])
     }
 
@@ -263,7 +258,10 @@ mod tests {
         assert!(!files.contains(&"mid.test.ts"));
         assert!(!files.contains(&"slow.test.ts"));
         assert_eq!(files[0], "fast.test.ts");
-        assert_eq!(pruned_files_sorted(&plan), vec!["mid.test.ts", "slow.test.ts"]);
+        assert_eq!(
+            pruned_files_sorted(&plan),
+            vec!["mid.test.ts", "slow.test.ts"]
+        );
         assert_eq!(plan.estimated_total_ms, 5100.0);
     }
 
@@ -345,7 +343,10 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(run_files(&plan), vec!["slow.test.ts"]);
-        assert_eq!(pruned_files_sorted(&plan), vec!["fast.test.ts", "mid.test.ts"]);
+        assert_eq!(
+            pruned_files_sorted(&plan),
+            vec!["fast.test.ts", "mid.test.ts"]
+        );
     }
 
     #[test]

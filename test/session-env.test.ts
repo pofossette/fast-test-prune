@@ -45,6 +45,7 @@ const ENV_KEYS = [
   'VITEST_BUDGET_SKIP',
   'VITEST_BUDGET_BASE',
   'VITEST_BUDGET_HEAD',
+  'VITEST_BUDGET_NO_NATIVE',
 ] as const;
 
 describe('BudgetSession diff env propagation', () => {
@@ -63,6 +64,10 @@ describe('BudgetSession diff env propagation', () => {
       savedEnv[key] = process.env[key];
       delete process.env[key];
     }
+    // The propagation assertions below spy on the TS diff module; force the
+    // TS fallback so they also hold when the native binding is built
+    // (the CI verify job builds it before running this suite).
+    process.env.VITEST_BUDGET_NO_NATIVE = '1';
     captured.getChangedFilesWithPatch.length = 0;
     captured.touchedSymbolsOf.length = 0;
 

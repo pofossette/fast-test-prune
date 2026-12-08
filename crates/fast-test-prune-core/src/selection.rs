@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use indexmap::IndexMap;
 
 use crate::graph::{
-    collect_dependents, default_bucket_of, is_test_file, CollectOptions, DEFAULT_FAN_OUT_NEIGHBOR_CAP,
-    DEFAULT_FAN_OUT_THRESHOLD, DEFAULT_MAX_HOPS,
+    collect_dependents, default_bucket_of, is_test_file, CollectOptions,
+    DEFAULT_FAN_OUT_NEIGHBOR_CAP, DEFAULT_FAN_OUT_THRESHOLD, DEFAULT_MAX_HOPS,
 };
 use crate::types::{
     EdgeKind, PlanSelectionInput, RecallReason, RuleAction, SelectedTest, Selection,
@@ -52,9 +52,8 @@ const DEFAULT_WEIGHTS: Weights = Weights {
 };
 
 pub fn is_parseable(path: &str) -> bool {
-    const PARSEABLE_SUFFIXES: [&str; 8] = [
-        ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
-    ];
+    const PARSEABLE_SUFFIXES: [&str; 8] =
+        [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
     PARSEABLE_SUFFIXES.iter().any(|s| path.ends_with(s))
 }
 
@@ -63,10 +62,7 @@ fn is_dependency_candidate(path: &str) -> bool {
         ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".sql", ".json", ".yaml",
         ".yml", ".proto",
     ];
-    CANDIDATE_SUFFIXES
-        .iter()
-        .any(|s| path.ends_with(s))
-        || path.ends_with(".go")
+    CANDIDATE_SUFFIXES.iter().any(|s| path.ends_with(s)) || path.ends_with(".go")
 }
 
 fn basename(path: &str) -> &str {
@@ -75,7 +71,10 @@ fn basename(path: &str) -> &str {
 
 fn stem(path: &str) -> &str {
     let base = basename(path);
-    for ext in [".tsx", ".ts", ".jsx", ".js", ".mtsx", ".mts", ".ctsx", ".cts", ".mjsx", ".mjs", ".cjsx", ".cjs"] {
+    for ext in [
+        ".tsx", ".ts", ".jsx", ".js", ".mtsx", ".mts", ".ctsx", ".cts", ".mjsx", ".mjs", ".cjsx",
+        ".cjs",
+    ] {
         if let Some(stripped) = base.strip_suffix(ext) {
             return stripped;
         }
@@ -168,10 +167,20 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         input.channels.path_literal.unwrap_or(true),
         input.channels.co_change.unwrap_or(true),
     );
-    let (ch_changed_test, ch_name_mapping, ch_dependency, ch_config_rules, ch_runtime_only, ch_path_literal, ch_co_change) =
-        channels;
+    let (
+        ch_changed_test,
+        ch_name_mapping,
+        ch_dependency,
+        ch_config_rules,
+        ch_runtime_only,
+        ch_path_literal,
+        ch_co_change,
+    ) = channels;
     let weights = Weights {
-        changed_test: input.weights.changed_test.unwrap_or(DEFAULT_WEIGHTS.changed_test),
+        changed_test: input
+            .weights
+            .changed_test
+            .unwrap_or(DEFAULT_WEIGHTS.changed_test),
         name_mapping_same_path: input
             .weights
             .name_mapping_same_dir
@@ -184,7 +193,10 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             .weights
             .name_mapping_cross_pkg
             .unwrap_or(DEFAULT_WEIGHTS.name_mapping_cross_project),
-        rule_recall: input.weights.config_rule.unwrap_or(DEFAULT_WEIGHTS.rule_recall),
+        rule_recall: input
+            .weights
+            .config_rule
+            .unwrap_or(DEFAULT_WEIGHTS.rule_recall),
         dependency_base: input
             .weights
             .dependency_base
@@ -193,8 +205,14 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             .weights
             .dependency_hop_decay
             .unwrap_or(DEFAULT_WEIGHTS.dependency_hop_penalty),
-        runtime_only: input.weights.runtime_only.unwrap_or(DEFAULT_WEIGHTS.runtime_only),
-        path_literal: input.weights.path_literal.unwrap_or(DEFAULT_WEIGHTS.path_literal),
+        runtime_only: input
+            .weights
+            .runtime_only
+            .unwrap_or(DEFAULT_WEIGHTS.runtime_only),
+        path_literal: input
+            .weights
+            .path_literal
+            .unwrap_or(DEFAULT_WEIGHTS.path_literal),
         co_change: input.weights.co_change.unwrap_or(DEFAULT_WEIGHTS.co_change),
     };
     let rule_decisions: HashMap<&str, &crate::types::RuleDecision> = if ch_config_rules {
@@ -235,7 +253,13 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
         let file = file.as_str();
         if is_test_file(file) {
             if ch_changed_test {
-                upsert(&mut tests, file, weights.changed_test, true, RecallReason::ChangedTest);
+                upsert(
+                    &mut tests,
+                    file,
+                    weights.changed_test,
+                    true,
+                    RecallReason::ChangedTest,
+                );
                 matched_changed.insert(file);
             }
             continue;
@@ -350,9 +374,7 @@ pub fn select_impacted_tests(input: &PlanSelectionInput) -> Selection {
             .map(|(file, symbols)| {
                 (
                     file.clone(),
-                    symbols
-                        .as_ref()
-                        .map(|list| list.iter().cloned().collect()),
+                    symbols.as_ref().map(|list| list.iter().cloned().collect()),
                 )
             })
             .collect();
@@ -510,8 +532,8 @@ fn changed_has_runtime_observers(input: &PlanSelectionInput, file: &str) -> bool
 mod tests {
     use super::*;
     use crate::types::{
-        ChannelsInput, CoChangeTarget, EdgeKind, FusionInput, GraphInput, Names, PlanSelectionInput,
-        ProjectInfo, ReverseEdge, RuleDecision, WeightsInput,
+        ChannelsInput, CoChangeTarget, EdgeKind, FusionInput, GraphInput, Names,
+        PlanSelectionInput, ProjectInfo, ReverseEdge, RuleDecision, WeightsInput,
     };
 
     const ALL_TESTS: [&str; 5] = [
@@ -549,7 +571,11 @@ mod tests {
     }
 
     fn score_of(selection: &Selection, file: &str) -> Option<f64> {
-        selection.tests.iter().find(|t| t.file == file).map(|t| t.score)
+        selection
+            .tests
+            .iter()
+            .find(|t| t.file == file)
+            .map(|t| t.score)
     }
 
     fn assert_score_close(actual: Option<f64>, expected: f64) {
@@ -566,8 +592,14 @@ mod tests {
     fn path_affinity_tiers() {
         let selection = select_impacted_tests(&base_input(&["packages/foo/src/bar.ts"]));
         assert_score_close(score_of(&selection, "packages/foo/test/bar.test.ts"), 85.0);
-        assert_score_close(score_of(&selection, "packages/foo/test/nested/bar.test.ts"), 70.0);
-        assert_score_close(score_of(&selection, "packages/other/test/bar.test.ts"), 25.0);
+        assert_score_close(
+            score_of(&selection, "packages/foo/test/nested/bar.test.ts"),
+            70.0,
+        );
+        assert_score_close(
+            score_of(&selection, "packages/other/test/bar.test.ts"),
+            25.0,
+        );
         assert_score_close(score_of(&selection, "apps/web/test/bar.test.ts"), 25.0);
         assert_eq!(score_of(&selection, "packages/foo/test/baz.test.ts"), None);
     }
@@ -652,7 +684,10 @@ mod tests {
         }];
         let selection = select_impacted_tests(&input);
         assert_eq!(selection.tests.len(), 1);
-        assert_eq!(selection.tests[0].file, "packages/foo/test/dockerfile.test.ts");
+        assert_eq!(
+            selection.tests[0].file,
+            "packages/foo/test/dockerfile.test.ts"
+        );
         assert!(selection.tests[0].mandatory);
         assert_eq!(selection.hints, vec!["deploy config changed".to_string()]);
     }
@@ -773,7 +808,10 @@ mod tests {
             ],
         )]);
         let selection = select_impacted_tests(&input);
-        assert_score_close(score_of(&selection, "packages/foo/test/baz.test.ts"), 60.0 * 0.8);
+        assert_score_close(
+            score_of(&selection, "packages/foo/test/baz.test.ts"),
+            60.0 * 0.8,
+        );
     }
 
     #[test]
@@ -845,7 +883,7 @@ mod tests {
         // Default noisy-or: 100 × (1 - 0.2 × 0.75) = 85.
         assert_score_close(
             Some(select_impacted_tests(&make(FusionInput::default())).tests[0].score),
-            85.0
+            85.0,
         );
         assert_eq!(
             select_impacted_tests(&make(FusionInput {
