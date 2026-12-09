@@ -71,6 +71,8 @@
     "check": "biome check .",
     "check:docs": "node scripts/check-docs.mjs",
     "check:pack": "pnpm build && publint && npm pack --dry-run",
+    "bench:extreme": "pnpm build && node scripts/benchmark-extreme.mjs",
+    "bench:replay": "pnpm build && node scripts/benchmark-replay.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "build:native": "napi build --release --platform --cargo-cwd crates/fast-test-prune-core --js false",

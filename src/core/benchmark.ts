@@ -80,10 +80,14 @@ export interface DiscoverCommitsOptions {
   repoRoot: string;
   /** `git log --grep` filter (plain --grep semantics). */
   grep?: string | undefined;
-  /** Maximum number of commits (newest first). */
+  /** Maximum number of commits (newest first, or largest first when `sortByChurn`). */
   limit?: number | undefined;
   /** Explicit commit list; takes precedence over grep/log discovery. */
   commits?: readonly string[] | undefined;
+  /** Keep only commits touching at least N files (mines large refactors). */
+  minChangedFiles?: number | undefined;
+  /** Sort discovered commits by number of changed files descending. */
+  sortByChurn?: boolean | undefined;
 }
 
 export interface DiscoverCommitsResult {
@@ -139,18 +143,58 @@ export function discoverReplayCommits(options: DiscoverCommitsOptions): Discover
       skipped,
     };
   }
-  const args = ['log', '--no-merges', '--format=%H%x09%s'];
-  if (options.grep !== undefined) args.push(`--grep=${options.grep}`);
-  if (options.limit !== undefined) args.push('-n', String(options.limit));
-  const commits: ReplayCommit[] = [];
-  for (const line of git(repoRoot, args).split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    const sep = trimmed.indexOf('\t');
-    if (sep === -1) continue;
-    commits.push({ sha: trimmed.slice(0, sep), subject: trimmed.slice(sep + 1) });
+  const needChurnScan =
+    (options.minChangedFiles !== undefined && options.minChangedFiles > 0) ||
+    options.sortByChurn === true;
+  if (!needChurnScan) {
+    const args = ['log', '--no-merges', '--format=%H%x09%s'];
+    if (options.grep !== undefined) args.push(`--grep=${options.grep}`);
+    if (options.limit !== undefined) args.push('-n', String(options.limit));
+    const commits: ReplayCommit[] = [];
+    for (const line of git(repoRoot, args).split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed === '') continue;
+      const sep = trimmed.indexOf('\t');
+      if (sep === -1) continue;
+      commits.push({ sha: trimmed.slice(0, sep), subject: trimmed.slice(sep + 1) });
+    }
+    return { commits, skipped: [] };
   }
-  return { commits, skipped: [] };
+
+  const scanCap = Math.max((options.limit ?? 15) * 20, 200);
+  const args = ['log', '--no-merges', '--shortstat', '--format=%H%x09%s', '-n', String(scanCap)];
+  if (options.grep !== undefined) args.push(`--grep=${options.grep}`);
+  const candidates: { sha: string; subject: string; filesChanged: number }[] = [];
+  let current: { sha: string; subject: string } | undefined;
+  for (const rawLine of git(repoRoot, args).split('\n')) {
+    const line = rawLine.trim();
+    if (line === '') continue;
+    const sep = line.indexOf('\t');
+    if (sep !== -1) {
+      if (current) candidates.push({ ...current, filesChanged: 0 });
+      current = { sha: line.slice(0, sep), subject: line.slice(sep + 1) };
+      continue;
+    }
+    const m = /^(\d+)\s+files?\s+changed/.exec(line);
+    if (m && current) {
+      candidates.push({ ...current, filesChanged: Number.parseInt(m[1]!, 10) });
+      current = undefined;
+    }
+  }
+  if (current) candidates.push({ ...current, filesChanged: 0 });
+
+  const minFiles = options.minChangedFiles ?? 1;
+  let filtered = candidates.filter((c) => c.filesChanged >= minFiles);
+  if (options.sortByChurn) {
+    filtered = [...filtered].sort((a, b) => b.filesChanged - a.filesChanged);
+  }
+  if (options.limit !== undefined) {
+    filtered = filtered.slice(0, options.limit);
+  }
+  return {
+    commits: filtered.map(({ sha, subject }) => ({ sha, subject })),
+    skipped: [],
+  };
 }
 
 // ── Variants & results ────────────────────────────────────────────────
@@ -243,6 +287,8 @@ export interface ReplayOptions {
   grep?: string | undefined;
   limit?: number | undefined;
   commits?: readonly string[] | undefined;
+  minChangedFiles?: number | undefined;
+  sortByChurn?: boolean | undefined;
   /** Budget tiers in ms. Default [10000, 15000, 20000, 30000]. */
   budgetsMs?: readonly number[] | undefined;
   /**
@@ -428,6 +474,8 @@ export function replayHistory(options: ReplayOptions): ReplayReport {
     grep: options.grep,
     limit: options.limit,
     commits: options.commits,
+    minChangedFiles: options.minChangedFiles,
+    sortByChurn: options.sortByChurn,
   });
   const skipped: SkippedCommit[] = [...discovery.skipped];
 

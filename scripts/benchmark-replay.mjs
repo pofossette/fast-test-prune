@@ -40,6 +40,9 @@ Options:
   --grep <pattern>    git log --grep filter for commit discovery (e.g. 'fix')
   --commits <list>    Comma-separated explicit commit shas (overrides --grep)
   --limit <n>         Max number of commits to replay
+  --min-changed <n>   Only replay commits touching at least N files
+  --extreme           Mine extreme high-churn commits (implies --min-changed 10
+                      when unset and sorts largest diffs first)
   --budgets <list>    Comma-separated budget tiers: '15s,30s,5000ms'
                       (default: 10000,15000,20000,30000 ms)
   --ablation          Run channel/fusion/ranking ablation variants
@@ -91,6 +94,8 @@ function parseArgs(argv) {
     grep: undefined,
     commits: undefined,
     limit: undefined,
+    minChanged: undefined,
+    extreme: false,
     budgets: undefined,
     ablation: false,
     mask: true,
@@ -131,6 +136,18 @@ function parseArgs(argv) {
         options.limit = value;
         break;
       }
+      case '--min-changed': {
+        const raw = readValue(flag, inline, next);
+        const value = Number(raw);
+        if (!Number.isInteger(value) || value <= 0) {
+          throw new UsageError(`invalid --min-changed: ${raw}`);
+        }
+        options.minChanged = value;
+        break;
+      }
+      case '--extreme':
+        options.extreme = true;
+        break;
       case '--budgets': {
         const raw = readValue(flag, inline, next);
         const tiers = [];
@@ -371,6 +388,8 @@ async function main() {
     grep: options.grep,
     commits: options.commits,
     limit: options.limit,
+    minChangedFiles: options.extreme ? (options.minChanged ?? 10) : options.minChanged,
+    sortByChurn: options.extreme,
     budgetsMs: options.budgets,
     maskChangedTests: options.mask,
     variants: options.ablation ? ablationVariants() : undefined,

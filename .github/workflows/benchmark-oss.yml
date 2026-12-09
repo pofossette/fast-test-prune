@@ -20,6 +20,11 @@ on:
         type: boolean
         required: false
         default: true
+      extreme:
+        description: "Mine extreme high-churn commits (--extreme)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -72,6 +77,10 @@ jobs:
           if [ "${{ inputs.ablation }}" != "false" ]; then
             ABLATION_FLAG="--ablation"
           fi
+          EXTREME_FLAG=""
+          if [ "${{ inputs.extreme }}" = "true" ]; then
+            EXTREME_FLAG="--extreme"
+          fi
           mkdir -p reports
           node scripts/benchmark-replay.mjs \
             --repo ../target-repo \
@@ -79,6 +88,7 @@ jobs:
             --limit "${{ inputs.limit || '15' }}" \
             --budgets "${{ inputs.budgets || '10s,15s,30s' }}" \
             $ABLATION_FLAG \
+            $EXTREME_FLAG \
             --out "reports/${SAFE_NAME}.md"
           node scripts/benchmark-replay.mjs \
             --repo ../target-repo \
@@ -86,6 +96,7 @@ jobs:
             --limit "${{ inputs.limit || '15' }}" \
             --budgets "${{ inputs.budgets || '10s,15s,30s' }}" \
             $ABLATION_FLAG \
+            $EXTREME_FLAG \
             --out "reports/${SAFE_NAME}.json"
           {
             echo "## ${{ matrix.repo }}"
